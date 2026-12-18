@@ -77,6 +77,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     private var screenPump: Task<Void, Never>?
 
     private let secrets = KeychainSecretStore()
+    private let tunnel: CellUseTunnelController
     private let loopback: KairosLoopbackManager
     private lazy var phone = DriverPhoneControl { [weak self] in self?.phoneDriver }
     private let diagnostics = KairosDiagnosticsLogger()
@@ -113,6 +114,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let tunnel = CellUseTunnelController(providerBundleIdentifier: "io.haipro.kairos.tunnel")
+        self.tunnel = tunnel
         loopback = KairosLoopbackManager(tunnel: tunnel)
         tts = KairosTTSRouter(mode: .nativeRealtimeAudio, secretProvider: secrets)
         restoreSettings()
@@ -375,7 +377,16 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         return nil
         #else
         do {
-            let hub = try DeviceHubPhoneConnection { [weak self] in self?.tunnelMode != .externalProxyRules }
+            let hub = try DeviceHubPhoneConnection(
+                tunnel: tunnel,
+                loopbackMode: { [weak self] in
+                    switch self?.tunnelMode ?? .autoCompatibleProxy {
+                    case .autoCompatibleProxy: .auto
+                    case .externalProxyRules: .externalProxyRoute
+                    case .builtinTunnel: .embeddedTunnel
+                    }
+                }
+            )
             hub.onStateChange = { [weak self] state in self?.apply(phoneState: state) }
             deviceHub = hub
             if phoneDriver == nil { phoneDriver = hub }
@@ -392,7 +403,14 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         case .idle:
             phoneLink = .idle
         case .startingTunnel:
-            phoneLink = KairosPhoneLinkStatus(stage: .connecting, detail: "正在启动本机回环隧道（首次需允许添加 VPN 配置）")
+            let externalRoute = tunnelMode == .externalProxyRules
+                || (tunnelMode == .autoCompatibleProxy && SystemVPNDetector().isOtherVPNActive())
+            phoneLink = KairosPhoneLinkStatus(
+                stage: .connecting,
+                detail: externalRoute
+                    ? "正在通过外部代理检查 10.7.0.1 回环路由（不启动内置 VPN）…"
+                    : "正在启动本机回环隧道（首次需允许添加 VPN 配置）"
+            )
         case .connecting, .checkingReadiness:
             phoneLink = KairosPhoneLinkStatus(stage: .connecting, detail: "正在连接这台 iPhone 的开发者服务…")
         case .pairingRequired:
@@ -428,12 +446,13 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     static func message(for issue: PhoneSetupIssue) -> String {
         switch issue {
         case .tunnel: "请允许 Kairos 的 VPN 配置后重试"
+        case .externalProxyRouteMissing: "未检测到 10.7.0.1 回环路由（已跳过内置 VPN，不会断开小火箭）。请打开 Shadowrocket → 设置 → 其他 → 开启 Include Route 10.7.0.1/32，重连小火箭后再试。"
         case .pairing: "请重新配对：设置 ▸ 隐私与安全性 ▸ 开发者模式"
         case .developerMode: "请在 设置 ▸ 隐私与安全性 中开启开发者模式并按提示重启"
         case .unlockPhone: "请解锁 iPhone 后重试"
         case .prepareServices: "这台 iPhone 的开发者服务尚未准备好，请先用电脑上的 Xcode 准备一次"
         case .localNetwork: "请在 设置 ▸ Kairos 中允许本地网络"
-        case .unreachable: "设备不可达：保持屏幕常亮、Wi-Fi 开启，并重新连接回环隧道"
+        case .unreachable: "设备不可达：请保持屏幕常亮、Wi-Fi 开启；如正使用小火箭，请确认「设置 → 其他」已开启 Include Route 10.7.0.1/32 并重连。"
         case .anotherSession: "另一个设备控制会话正在占用，请关闭后重试"
         case .incompatibleRuntime: "当前运行时与这台 iPhone 的 iOS 版本不兼容"
         case .screenUnavailable: "暂时拿不到最新截图，请唤醒屏幕后重连"

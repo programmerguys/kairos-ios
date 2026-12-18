@@ -280,6 +280,8 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
                                 .foregroundStyle(KairosTheme.statusError)
                         }
                     }
+
+                    shadowrocketQuickGuide
                 }
             }
         }
@@ -474,7 +476,35 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
                         }
                         .buttonStyle(KairosTactileButtonStyle())
                     }
+
+                    shadowrocketQuickGuide
                 }
+            }
+        }
+    }
+
+    private var shadowrocketQuickGuide: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Divider().overlay(KairosTheme.hairlineStroke)
+            HStack(alignment: .center, spacing: 8) {
+                Text("小火箭 → 设置 → 其他 → 开启 Include Route 10.7.0.1/32（仅需一次）")
+                    .font(KairosTypography.microBadge)
+                    .foregroundStyle(KairosTheme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Button {
+                    if let url = URL(string: "shadowrocket://") {
+                        openURL(url)
+                    }
+                } label: {
+                    Label("打开 Shadowrocket", systemImage: "arrow.up.forward.app")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(KairosTheme.ink)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(KairosTheme.controlFill, in: Capsule())
+                }
+                .buttonStyle(KairosTactileButtonStyle())
             }
         }
     }

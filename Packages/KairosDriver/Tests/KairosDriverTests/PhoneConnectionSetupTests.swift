@@ -195,3 +195,15 @@ private enum WaitFailure: Error { case timedOut }
     #expect(connection.state == .idle)
     #expect(driver.calls.filter { $0 == "close" }.count == 2)
 }
+
+@Test @MainActor func externalProxyRouteMissingSurfacesActionableStateInsteadOfSilentIdle() async throws {
+    let driver = SetupDriver()
+    driver.tunnelIssue = .externalProxyRouteMissing
+    let setup = PhoneConnectionSetup(driver: driver)
+    setup.pair()
+    try await settle { setup.state == .needsAction(.externalProxyRouteMissing) }
+    #expect(!driver.calls.contains("pair"))
+    #expect(PhoneSetupIssue.externalProxyRouteMissing.message.contains("10.7.0.1/32"))
+    await setup.disconnect()
+    #expect(setup.state == .idle)
+}

@@ -76,10 +76,17 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         set { setup.onChange = newValue }
     }
 
-    /// - Parameter useEmbeddedTunnel: asked at connect time; `false` when the user routes the
-    ///   developer-service address through an external proxy app instead.
+    /// - Parameters:
+    ///   - tunnel: Shared embedded tunnel controller (optional; creates one if omitted).
+    ///   - loopbackMode: Current dual-channel loopback mode queried at connect/pair time.
+    ///     In `.externalProxyRoute`, or `.auto` when an external VPN (e.g. Shadowrocket) is running,
+    ///     pairing and connecting completely skip the embedded `CellUseTunnel` so the external VPN
+    ///     is never displaced.
     init(configuration: Configuration = Configuration(),
-         useEmbeddedTunnel: @escaping @MainActor () -> Bool = { true }) throws {
+         tunnel: CellUseTunnelController? = nil,
+         loopbackMode: @escaping @MainActor () -> LoopbackTransportMode = { .auto },
+         vpnDetector: any ForeignVPNDetecting = SystemVPNDetector(),
+         probe: any LoopbackProbing = TCPLoopbackProbe()) throws {
         let route = try ConnectionRoute(mode: .localVPN, peer: configuration.tunnel.deviceAddress)
         let recorder = try ConnectionDiagnostics.makeRecorder()
         let native = RoutedNativeClient.wrap(try NativeSessionClient.deviceHubLive(probeScreenshots: true),
@@ -89,10 +96,15 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         let persistence = PairingPersistenceClient.live(descriptor: .pairingVault(service: configuration.pairingService))
         let client = DeviceHubClient.live(nativeSessions: native, configuration: transport,
                                           diagnostics: recorder, pairingPersistence: persistence)
+        let sharedTunnel = tunnel ?? CellUseTunnelController(providerBundleIdentifier: configuration.providerBundleIdentifier)
         driver = NativeConnectionDriver(client: client,
-            tunnel: CellUseTunnelController(providerBundleIdentifier: configuration.providerBundleIdentifier),
-            configuration: configuration.tunnel, displayName: configuration.appName,
-            useEmbeddedTunnel: useEmbeddedTunnel)
+            route: route,
+            tunnel: sharedTunnel,
+            configuration: configuration.tunnel,
+            displayName: configuration.appName,
+            loopbackMode: loopbackMode,
+            vpnDetector: vpnDetector,
+            probe: probe)
         setup = PhoneConnectionSetup(driver: driver)
     }
 
@@ -171,30 +183,70 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
     private(set) var latestFrame: RemoteDisplayFrame?
     private(set) var inputReady = false
     private let client: DeviceHubClient
+    private let route: ConnectionRoute
     private let tunnel: CellUseTunnelController
+    private let loopback: KairosLoopbackManager
     private let configuration: TunnelConfiguration
     private let displayName: String
-    private let useEmbeddedTunnel: @MainActor () -> Bool
+    private let loopbackMode: @MainActor () -> LoopbackTransportMode
     private var startedTunnel = false
+    private var usingExternalProxy = false
     private var discovery: Task<Void, Never>?
     private var events: Task<Void, Never>?
     private var frames: Task<Void, Never>?
     private var available: [DeviceSummary] = []
     private var token = UUID()
 
-    init(client: DeviceHubClient, tunnel: CellUseTunnelController, configuration: TunnelConfiguration,
-         displayName: String, useEmbeddedTunnel: @escaping @MainActor () -> Bool) {
-        self.client = client; self.tunnel = tunnel
-        self.configuration = configuration; self.displayName = displayName
-        self.useEmbeddedTunnel = useEmbeddedTunnel
+    init(client: DeviceHubClient, route: ConnectionRoute, tunnel: CellUseTunnelController,
+         configuration: TunnelConfiguration, displayName: String,
+         loopbackMode: @escaping @MainActor () -> LoopbackTransportMode,
+         vpnDetector: any ForeignVPNDetecting, probe: any LoopbackProbing) {
+        self.client = client
+        self.route = route
+        self.tunnel = tunnel
+        self.loopback = KairosLoopbackManager(
+            tunnel: tunnel,
+            mode: loopbackMode(),
+            foreignVPNPolicy: .yield,
+            endpoint: LoopbackEndpoint(host: configuration.deviceAddress, port: 49152),
+            probe: probe,
+            vpnDetector: vpnDetector
+        )
+        self.configuration = configuration
+        self.displayName = displayName
+        self.loopbackMode = loopbackMode
     }
 
     func startTunnel() async throws {
-        if useEmbeddedTunnel() {
-            do { try await tunnel.connect(configuration: configuration, displayName: displayName) }
-            catch is CancellationError { throw CancellationError() }
-            catch { throw PhoneSetupIssue.tunnel }
-            startedTunnel = true
+        loopback.mode = loopbackMode()
+        let route = self.route
+        let decision: LoopbackDecision
+        do {
+            decision = try await loopback.prepareForDeviceLink {
+                let status = VPNRouteCheck.status(for: route)
+                return status == .tunnel || status == .direct
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw PhoneSetupIssue.tunnel
+        }
+        switch decision.outcome {
+        case .ready(.externalProxy):
+            usingExternalProxy = true
+            startedTunnel = false
+        case .ready(.embeddedTunnel):
+            usingExternalProxy = false
+            startedTunnel = decision.startedEmbeddedTunnel
+        case .unavailable(let reason):
+            usingExternalProxy = false
+            startedTunnel = false
+            switch reason {
+            case .externalRouteUnreachable, .foreignVPNWouldBeDisplaced, .proxyLoopbackMissing:
+                throw PhoneSetupIssue.externalProxyRouteMissing
+            case .embeddedTunnelFailed:
+                throw PhoneSetupIssue.tunnel
+            }
         }
         let generation = token
         discovery = Task { [weak self, client] in
@@ -244,7 +296,9 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         let deadline = ContinuousClock.now.advanced(by: .seconds(20))
         while !available.contains(where: { $0.id.rawValue == deviceID && $0.reachability == .reachable }) {
             try Task.checkCancellation()
-            guard ContinuousClock.now < deadline else { throw PhoneSetupIssue.unreachable }
+            guard ContinuousClock.now < deadline else {
+                throw usingExternalProxy ? PhoneSetupIssue.externalProxyRouteMissing : PhoneSetupIssue.unreachable
+            }
             try await Task.sleep(for: .milliseconds(150))
         }
         let opened: DeviceSession
@@ -285,10 +339,10 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         token = UUID()
         events?.cancel(); frames?.cancel(); discovery?.cancel()
         events = nil; frames = nil; discovery = nil
-        available = []; inputReady = false; latestFrame = nil
+        available = []; inputReady = false; latestFrame = nil; usingExternalProxy = false
         let old = session; session = nil
         if let old { await old.disconnect() }
-        if startedTunnel { tunnel.disconnect(); startedTunnel = false }
+        if startedTunnel { loopback.deactivate(); startedTunnel = false }
     }
 
     static func issue(_ error: Error) -> PhoneSetupIssue {

@@ -11,13 +11,14 @@ public struct PhonePairedDevice: Equatable, Identifiable, Sendable {
 }
 
 public enum PhoneSetupIssue: Error, Equatable, Sendable {
-    case tunnel, pairing, developerMode, unlockPhone, prepareServices, localNetwork
+    case tunnel, externalProxyRouteMissing, pairing, developerMode, unlockPhone, prepareServices, localNetwork
     case unreachable, anotherSession, incompatibleRuntime, screenUnavailable
     case inputUnavailable, portraitRequired, connectionLost, invalidSelection, failed
 
     public var message: String {
         switch self {
         case .tunnel: "Approve the app's VPN connection and try again. Check the embedded extension's signing if it cannot start."
+        case .externalProxyRouteMissing: "Enable Include Route 10.7.0.1/32 in your external proxy (e.g. Shadowrocket > Settings > Other), reconnect it, and try again."
         case .pairing: "Pair this iPhone in Settings, then return to the app."
         case .developerMode: "Enable Developer Mode in Settings > Privacy & Security and complete the restart prompts."
         case .unlockPhone: "Unlock the iPhone and try again."

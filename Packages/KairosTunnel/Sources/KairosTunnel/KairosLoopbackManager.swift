@@ -1,3 +1,6 @@
+#if canImport(Darwin)
+import Darwin
+#endif
 import Foundation
 import Network
 
@@ -65,11 +68,11 @@ public enum LoopbackUnavailableReason: String, Codable, Equatable, Sendable, Err
     public var errorDescription: String? {
         switch self {
         case .externalRouteUnreachable:
-            "代理 App 没有回环 10.7.0.1。请在 Shadowrocket / Karing 中为 10.7.0.1/32 配置本机回环规则，或改用自动模式。"
+            "未检测到 10.7.0.1 回环路由。请打开 Shadowrocket → 设置 → 其他 → 开启 Include Route 10.7.0.1/32 并重连小火箭后重试。"
         case .proxyLoopbackMissing:
-            "当前模型需要代理出海，但代理没有配置 10.7.0.1 回环。为避免断开代理，Kairos 不会启动内置 VPN。"
+            "当前模型需要代理出海，但尚未配置 10.7.0.1 回环。为避免断开小火箭，Kairos 不会启动内置 VPN。请在 Shadowrocket → 设置 → 其他 → 开启 Include Route 10.7.0.1/32 并重连小火箭。"
         case .foreignVPNWouldBeDisplaced:
-            "检测到其它 VPN 正在运行且未配置回环。启动内置 VPN 会把它顶掉，已暂停。"
+            "检测到外部 VPN（如小火箭）正在运行且未配置 10.7.0.1 回环。为避免顶掉小火箭，Kairos 不会启动内置 VPN。请在 Shadowrocket → 设置 → 其他 → 开启 Include Route 10.7.0.1/32 并重连小火箭。"
         case .embeddedTunnelFailed:
             "内置回环 VPN 未能启动。请允许 VPN 配置后重试。"
         }
@@ -153,12 +156,67 @@ public final class KairosLoopbackManager {
         return decision
     }
 
+    /// Prepares the loopback route for DeviceHub discovery, 6-digit pairing, and session connect.
+    /// Unlike `activate(for:)`, pairing may run before developer services are listening on port 49152,
+    /// so an existing kernel `utun` route to 10.7.0.1 (`hasTunnelRoute`) is already sufficient to reuse
+    /// the external proxy without ever starting Kairos' embedded VPN.
+    public func prepareForDeviceLink(
+        hasTunnelRoute: @escaping @Sendable () -> Bool = { false }
+    ) async throws -> LoopbackDecision {
+        guard !busy else { throw TunnelError.operationInProgress }
+        busy = true
+        defer { busy = false }
+        let decision = await decideForDeviceLink(hasTunnelRoute: hasTunnelRoute)
+        lastDecision = decision
+        return decision
+    }
+
     /// Stops the embedded tunnel only if this manager started it.
     public func deactivate() {
         guard ownsEmbeddedTunnel else { return }
         ownsEmbeddedTunnel = false
         tunnel.stopLoopback()
         lastDecision = nil
+    }
+
+    private func decideForDeviceLink(
+        hasTunnelRoute: @Sendable () -> Bool
+    ) async -> LoopbackDecision {
+        // Our own tunnel from an earlier activation is already the route.
+        if tunnel.isLoopbackConnected {
+            let reachable = await probe.isReachable(endpoint, timeout: probeTimeout)
+            return LoopbackDecision(outcome: .ready(.embeddedTunnel), serviceReachable: reachable,
+                                    startedEmbeddedTunnel: false)
+        }
+        switch mode {
+        case .embeddedTunnel:
+            return await startEmbedded()
+        case .externalProxyRoute:
+            if hasTunnelRoute() {
+                let reachable = await probe.isReachable(endpoint, timeout: probeTimeout)
+                return LoopbackDecision(outcome: .ready(.externalProxy), serviceReachable: reachable,
+                                        startedEmbeddedTunnel: false)
+            }
+            if await probe.isReachable(endpoint, timeout: probeTimeout) {
+                return LoopbackDecision(outcome: .ready(.externalProxy), serviceReachable: true,
+                                        startedEmbeddedTunnel: false)
+            }
+            return unavailable(.externalRouteUnreachable)
+        case .auto:
+            if hasTunnelRoute() {
+                let reachable = await probe.isReachable(endpoint, timeout: probeTimeout)
+                return LoopbackDecision(outcome: .ready(.externalProxy), serviceReachable: reachable,
+                                        startedEmbeddedTunnel: false)
+            }
+            if await probe.isReachable(endpoint, timeout: probeTimeout) {
+                return LoopbackDecision(outcome: .ready(.externalProxy), serviceReachable: true,
+                                        startedEmbeddedTunnel: false)
+            }
+            if foreignVPNPolicy == .yield && vpnDetector.isOtherVPNActive() {
+                return unavailable(.foreignVPNWouldBeDisplaced)
+            }
+            return await startEmbedded()
+        }
     }
 
     private func decide(for egress: ModelEgress) async -> LoopbackDecision {
@@ -254,17 +312,47 @@ private final class ProbeOnce: @unchecked Sendable {
 }
 
 /// Heuristic: the system proxy settings list one scoped entry per active
-/// tunnel-like interface. Call it only while Kairos' own tunnel is down.
+/// tunnel-like interface; as a fallback on iOS, an active IPv4 `utun` interface
+/// also indicates a running TUN-mode VPN (e.g. Shadowrocket / WireGuard).
+/// Call it only while Kairos' own tunnel is down.
 public struct SystemVPNDetector: ForeignVPNDetecting {
     public init() {}
     public func isOtherVPNActive() -> Bool {
-        guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any],
-              let scoped = settings["__SCOPED__"] as? [String: Any] else { return false }
-        return Self.containsTunnelInterface(Array(scoped.keys))
+        if let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any],
+           let scoped = settings["__SCOPED__"] as? [String: Any],
+           Self.containsTunnelInterface(Array(scoped.keys)) {
+            return true
+        }
+        #if os(iOS)
+        return Self.hasActiveIPv4TunnelInterface()
+        #else
+        return false
+        #endif
     }
     static func containsTunnelInterface(_ names: [String]) -> Bool {
         names.contains { name in ["utun", "tun", "tap", "ppp", "ipsec"].contains { name.hasPrefix($0) } }
     }
+    #if os(iOS)
+    private static func hasActiveIPv4TunnelInterface() -> Bool {
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0 else { return false }
+        defer { freeifaddrs(interfaces) }
+        var cursor = interfaces
+        let requiredFlags = UInt32(IFF_UP | IFF_RUNNING)
+        while let item = cursor {
+            defer { cursor = item.pointee.ifa_next }
+            let flags = item.pointee.ifa_flags
+            guard (flags & requiredFlags) == requiredFlags,
+                  let addr = item.pointee.ifa_addr,
+                  Int32(addr.pointee.sa_family) == AF_INET else { continue }
+            let name = String(cString: item.pointee.ifa_name)
+            if name.hasPrefix("utun") || name.hasPrefix("tun") || name.hasPrefix("ipsec") {
+                return true
+            }
+        }
+        return false
+    }
+    #endif
 }
 
 #if os(iOS)

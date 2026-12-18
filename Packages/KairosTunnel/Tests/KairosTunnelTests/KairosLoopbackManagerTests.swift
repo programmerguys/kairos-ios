@@ -120,6 +120,59 @@ private struct FakeDetector: ForeignVPNDetecting {
         #expect(SystemVPNDetector.containsTunnelInterface(["ipsec0"]))
         #expect(!SystemVPNDetector.containsTunnelInterface(["en0", "pdp_ip0", "lo0"]))
     }
+
+    @Test func deviceLinkExternalProxyReusesKernelRouteBeforeServiceListens() async throws {
+        // Before pairing completes, 10.7.0.1:49152 may not answer TCP yet,
+        // but Shadowrocket's Include Route 10.7.0.1/32 already routes it to utun.
+        let probe = FakeProbe([false]), tunnel = FakeTunnel()
+        let m = manager(.externalProxyRoute, probe: probe, tunnel: tunnel, otherVPN: true)
+        let decision = try await m.prepareForDeviceLink(hasTunnelRoute: { true })
+        #expect(decision.outcome == .ready(.externalProxy))
+        #expect(!decision.startedEmbeddedTunnel)
+        #expect(tunnel.starts == 0)
+        m.deactivate()
+        #expect(tunnel.stops == 0)
+    }
+
+    @Test func deviceLinkExternalProxyNeverStartsEmbeddedTunnelWhenUnrouted() async throws {
+        let probe = FakeProbe([false]), tunnel = FakeTunnel()
+        let m = manager(.externalProxyRoute, probe: probe, tunnel: tunnel, otherVPN: true)
+        let decision = try await m.prepareForDeviceLink(hasTunnelRoute: { false })
+        #expect(decision.outcome == .unavailable(.externalRouteUnreachable))
+        #expect(tunnel.starts == 0)
+        #expect(LoopbackUnavailableReason.externalRouteUnreachable.errorDescription?.contains("Include Route 10.7.0.1/32") == true)
+    }
+
+    @Test func deviceLinkAutoSkipsEmbeddedTunnelWhenExternalVPNRoutesLoopback() async throws {
+        let probe = FakeProbe([false]), tunnel = FakeTunnel()
+        let m = manager(.auto, probe: probe, tunnel: tunnel, otherVPN: true)
+        let decision = try await m.prepareForDeviceLink(hasTunnelRoute: { true })
+        #expect(decision.outcome == .ready(.externalProxy))
+        #expect(!decision.startedEmbeddedTunnel)
+        #expect(tunnel.starts == 0)
+        m.deactivate()
+        #expect(tunnel.stops == 0)
+    }
+
+    @Test func deviceLinkAutoNeverDisplacesRunningExternalVPNWhenRouteMissing() async throws {
+        let probe = FakeProbe([false]), tunnel = FakeTunnel()
+        let m = manager(.auto, probe: probe, tunnel: tunnel, otherVPN: true)
+        let decision = try await m.prepareForDeviceLink(hasTunnelRoute: { false })
+        #expect(decision.outcome == .unavailable(.foreignVPNWouldBeDisplaced))
+        #expect(tunnel.starts == 0)
+        #expect(LoopbackUnavailableReason.foreignVPNWouldBeDisplaced.errorDescription?.contains("Include Route 10.7.0.1/32") == true)
+    }
+
+    @Test func deviceLinkAutoStartsEmbeddedTunnelWhenNoExternalVPNIsActive() async throws {
+        let probe = FakeProbe([false, true]), tunnel = FakeTunnel()
+        let m = manager(.auto, probe: probe, tunnel: tunnel, otherVPN: false)
+        let decision = try await m.prepareForDeviceLink(hasTunnelRoute: { false })
+        #expect(decision.outcome == .ready(.embeddedTunnel))
+        #expect(decision.startedEmbeddedTunnel)
+        #expect(tunnel.starts == 1)
+        m.deactivate()
+        #expect(tunnel.stops == 1)
+    }
 }
 
 /// Real sockets on 127.0.0.1: a listening port is reachable, a closed one is

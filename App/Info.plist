@@ -22,6 +22,10 @@
 	<string>1</string>
 	<key>KairosTunnelBundleID</key>
 	<string>io.haipro.kairos.tunnel</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>shadowrocket</string>
+	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Kairos 通过本机回环连接这台 iPhone 的开发者服务以执行你交代的操作。</string>
 	<key>NSMicrophoneUsageDescription</key>
