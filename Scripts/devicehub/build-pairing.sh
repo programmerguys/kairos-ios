@@ -126,97 +126,207 @@ fn pick_active_display_unique_id(value: &plist::Value) -> Option<String> {
     best_active.or(best_lit).or(best_primary)
 }
 
-/// Keeps a CoreDevice `displayservice` audio+video media stream alive during PNG probe mode.
-/// iOS's `dtuhidd` (`UniversalHidServiceClient`) silently drops ALL synthetic touch and keyboard
-/// HID reports unless a displayservice media stream is active. The RTP payload itself is discarded.
-struct HidAuthMediaStream {
-    client: DisplayServiceClient<Box<dyn idevice::ReadWrite>>,
-    _audio_udp: tcp::handle::UdpSocketHandle,
-    _video_udp: tcp::handle::UdpSocketHandle,
+/// Manages an on-demand CoreDevice `displayservice` media stream during PNG probe mode.
+/// iOS's `dtuhidd` (`UniversalHidServiceClient`) silently drops synthetic touch & keyboard
+/// HID reports unless a displayservice media stream is active, BUT keeping the displayservice
+/// audio stream active permanently causes iOS's `mediaserverd`/`AVConference` to hijack and
+/// silence app-level WebRTC microphone capture (`micLevel = 0.00`).
+///
+/// Strategy:
+/// 1. At idle (listening / speaking), keep only the RSD `DisplayServiceClient` open (zero audio impact).
+/// 2. On HID command, try video-only `start_media_stream` first (4s timeout, prioritizing active display)
+///    so `mediaserverd` audio is never touched if iOS accepts video-only.
+/// 3. Only if video-only is rejected by the negotiator, fall back to audio+video for the 1.2s HID burst
+///    and immediately tear it down once the burst finishes.
+const HID_AUTH_IDLE_MS: u64 = 1200;
+const HID_AUTH_START_TIMEOUT: Duration = Duration::from_secs(4);
+
+struct HidAuthSession {
+    client: Option<DisplayServiceClient<Box<dyn idevice::ReadWrite>>>,
+    audio_udp: tcp::handle::UdpSocketHandle,
+    video_udp: tcp::handle::UdpSocketHandle,
+    receiver_ip: String,
+    sender_ip: String,
+    active: bool,
+    idle_deadline: Option<tokio::time::Instant>,
 }
 
-async fn start_hid_auth_media_stream(
-    adapter: &mut tcp::handle::AdapterHandle,
-    handshake: &mut RsdHandshake,
-) -> Option<HidAuthMediaStream> {
-    if !handshake.services.contains_key(DISPLAY_SERVICE) {
-        return None;
-    }
-    let mut display = stage(
-        MEDIA_START_TIMEOUT,
-        display_service_connection_failed(),
-        DisplayServiceClient::connect_rsd(adapter, handshake),
-    )
-    .await
-    .ok()?;
-    let audio_udp = adapter.bind_udp(0).await.ok()?;
-    let video_udp = adapter.bind_udp(0).await.ok()?;
-    let receiver_ip = adapter.host_ip().to_string();
-    let sender_ip = adapter.peer_ip().to_string();
-    let call_info = CallInfoBlob {
-        call_id: 0,
-        client_version: 1,
-        device_type: "Mac17,7".into(),
-        framework_version: "2205.3.1".into(),
-        os_version: "25F71".into(),
-        device_name: None,
-        audio_device_uid: None,
-    };
-    let client_session_id = uuid::Uuid::new_v4();
-    let audio_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
-    let audio_offer = build_screen_audio_offer(&audio_call_id, &call_info).ok()?;
-    let audio_parameters = build_start_audio_parameters(
-        &receiver_ip,
-        audio_udp.local_port(),
-        &sender_ip,
-        AUDIO_SENDER_PORT,
-        audio_offer,
-        CLIENT_SUPPORTED_FEATURES,
-        client_session_id,
-    );
-    let _ = tokio::time::timeout(
-        MEDIA_START_TIMEOUT,
-        display.start_media_stream(audio_parameters),
-    )
-    .await
-    .ok()?
-    .ok()?;
-
-    // Try primary display (1) first, then secondary/inner display (2) and default (0)
-    // so unfolded foldable devices (e.g. iPhone Duo LCD-1) also authenticate dtuhidd.
-    for display_id in [PRIMARY_DISPLAY_ID, 2, 0] {
-        let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
-        let our_video_ssrc = nonzero_video_ssrc(uuid::Uuid::new_v4());
-        let Ok(video_offer) =
-            build_userspace_video_offer(&video_call_id, &call_info, our_video_ssrc)
-        else {
-            continue;
-        };
-        let video_parameters = build_start_video_parameters(
-            &receiver_ip,
-            video_udp.local_port(),
-            &sender_ip,
-            VIDEO_SENDER_PORT,
-            video_offer,
-            CLIENT_SUPPORTED_FEATURES,
-            display_id,
-            client_session_id,
-        );
-        if let Ok(Ok(_)) = tokio::time::timeout(
-            MEDIA_START_TIMEOUT,
-            display.start_media_stream(video_parameters),
+impl HidAuthSession {
+    async fn prepare(
+        adapter: &mut tcp::handle::AdapterHandle,
+        handshake: &mut RsdHandshake,
+    ) -> Option<Self> {
+        if !handshake.services.contains_key(DISPLAY_SERVICE) {
+            return None;
+        }
+        let display = stage(
+            HID_AUTH_START_TIMEOUT,
+            display_service_connection_failed(),
+            DisplayServiceClient::connect_rsd(adapter, handshake),
         )
         .await
-        {
-            return Some(HidAuthMediaStream {
-                client: display,
-                _audio_udp: audio_udp,
-                _video_udp: video_udp,
-            });
-        }
+        .ok()?;
+        let audio_udp = adapter.bind_udp(0).await.ok()?;
+        let video_udp = adapter.bind_udp(0).await.ok()?;
+        let receiver_ip = adapter.host_ip().to_string();
+        let sender_ip = adapter.peer_ip().to_string();
+        Some(Self {
+            client: Some(display),
+            audio_udp,
+            video_udp,
+            receiver_ip,
+            sender_ip,
+            active: false,
+            idle_deadline: None,
+        })
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), display.stop_media_stream()).await;
-    None
+
+    async fn reconnect_client(
+        &mut self,
+        adapter: &mut tcp::handle::AdapterHandle,
+        handshake: &mut RsdHandshake,
+    ) {
+        if self.client.is_some() || !handshake.services.contains_key(DISPLAY_SERVICE) {
+            return;
+        }
+        self.client = stage(
+            HID_AUTH_START_TIMEOUT,
+            display_service_connection_failed(),
+            DisplayServiceClient::connect_rsd(adapter, handshake),
+        )
+        .await
+        .ok();
+    }
+
+    async fn ensure_active(&mut self, active_display_unique_id: Option<&str>) -> bool {
+        self.idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(HID_AUTH_IDLE_MS));
+        if self.active {
+            return true;
+        }
+        let Some(display) = self.client.as_mut() else {
+            self.idle_deadline = None;
+            return false;
+        };
+        let call_info = CallInfoBlob {
+            call_id: 0,
+            client_version: 1,
+            device_type: "Mac17,7".into(),
+            framework_version: "2205.3.1".into(),
+            os_version: "25F71".into(),
+            device_name: None,
+            audio_device_uid: None,
+        };
+        let client_session_id = uuid::Uuid::new_v4();
+        let prefer_secondary = active_display_unique_id
+            .map(|id| id.contains("LCD-1") || id.contains("1"))
+            .unwrap_or(false);
+        let display_ids: [i64; 3] = if prefer_secondary {
+            [2, PRIMARY_DISPLAY_ID, 0]
+        } else {
+            [PRIMARY_DISPLAY_ID, 2, 0]
+        };
+
+        // Pass 1: Video-only (zero audio session impact on mediaserverd / WebRTC mic).
+        for display_id in display_ids {
+            let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+            let our_video_ssrc = nonzero_video_ssrc(uuid::Uuid::new_v4());
+            let Ok(video_offer) =
+                build_userspace_video_offer(&video_call_id, &call_info, our_video_ssrc)
+            else {
+                continue;
+            };
+            let video_parameters = build_start_video_parameters(
+                &self.receiver_ip,
+                self.video_udp.local_port(),
+                &self.sender_ip,
+                VIDEO_SENDER_PORT,
+                video_offer,
+                CLIENT_SUPPORTED_FEATURES,
+                display_id,
+                client_session_id,
+            );
+            if matches!(
+                tokio::time::timeout(HID_AUTH_START_TIMEOUT, display.start_media_stream(video_parameters)).await,
+                Ok(Ok(_))
+            ) {
+                eprintln!("devicehub.rust hid_auth_stream=ok mode=video_only display_id={display_id}");
+                self.active = true;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                return true;
+            }
+        }
+
+        // Pass 2: Fallback to burst-scoped audio+video if iOS negotiator requires audio setup first.
+        let audio_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+        if let Ok(audio_offer) = build_screen_audio_offer(&audio_call_id, &call_info) {
+            let audio_parameters = build_start_audio_parameters(
+                &self.receiver_ip,
+                self.audio_udp.local_port(),
+                &self.sender_ip,
+                AUDIO_SENDER_PORT,
+                audio_offer,
+                CLIENT_SUPPORTED_FEATURES,
+                client_session_id,
+            );
+            let audio_ok = matches!(
+                tokio::time::timeout(HID_AUTH_START_TIMEOUT, display.start_media_stream(audio_parameters)).await,
+                Ok(Ok(_))
+            );
+            if audio_ok {
+                for display_id in display_ids {
+                    let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+                    let our_video_ssrc = nonzero_video_ssrc(uuid::Uuid::new_v4());
+                    let Ok(video_offer) =
+                        build_userspace_video_offer(&video_call_id, &call_info, our_video_ssrc)
+                    else {
+                        continue;
+                    };
+                    let video_parameters = build_start_video_parameters(
+                        &self.receiver_ip,
+                        self.video_udp.local_port(),
+                        &self.sender_ip,
+                        VIDEO_SENDER_PORT,
+                        video_offer,
+                        CLIENT_SUPPORTED_FEATURES,
+                        display_id,
+                        client_session_id,
+                    );
+                    if matches!(
+                        tokio::time::timeout(HID_AUTH_START_TIMEOUT, display.start_media_stream(video_parameters)).await,
+                        Ok(Ok(_))
+                    ) {
+                        eprintln!("devicehub.rust hid_auth_stream=ok mode=audio_video_burst display_id={display_id}");
+                        self.active = true;
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        return true;
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(2), display.stop_media_stream()).await;
+            }
+        }
+
+        eprintln!("devicehub.rust hid_auth_stream=failed");
+        self.client = None;
+        self.active = false;
+        self.idle_deadline = None;
+        false
+    }
+
+    async fn stop_if_active(&mut self) {
+        self.idle_deadline = None;
+        if !self.active {
+            return;
+        }
+        if let Some(display) = self.client.as_mut() {
+            if tokio::time::timeout(Duration::from_secs(2), display.stop_media_stream())
+                .await
+                .is_err()
+            {
+                self.client = None;
+            }
+        }
+        self.active = false;
+    }
 }
 
 async fn query_active_display_unique_id(
@@ -314,9 +424,9 @@ async fn read_dvt_probe_frame(
     Ok(dimensions)
 }'''),
 ("    let mut universal_hid = stage(INPUT_TIMEOUT, input_service_connection_failed(),",
- """    // Open a displayservice media stream BEFORE enabling HID input so iOS's `dtuhidd`
-    // authentication gate allows synthetic touch & keyboard reports through.
-    let mut hid_auth_stream = start_hid_auth_media_stream(adapter, handshake).await;
+ """    // Prepare RSD DisplayServiceClient without starting any media stream at idle so iOS's
+    // microphone stays 100% free for WebRTC voice input; start/stop on-demand around HID bursts.
+    let mut hid_auth = HidAuthSession::prepare(adapter, handshake).await;
     let mut universal_hid = stage(INPUT_TIMEOUT, input_service_connection_failed(),"""),
 ("    let initial_orientation = stage(INPUT_TIMEOUT, orientation_state_failed(),\n        orientation.current_orientation()).await?;",
  "    let mut current_orientation = stage(INPUT_TIMEOUT, orientation_state_failed(),\n        orientation.current_orientation()).await?;"),
@@ -330,15 +440,44 @@ async fn read_dvt_probe_frame(
     let mut frame_counter: u32 = 0;
     let mut consecutive_capture_failures: u32 = 0;
     let result = 'probe: loop {
+        if let Some(ref mut auth) = hid_auth {
+            if auth.client.is_none() {
+                auth.reconnect_client(adapter, handshake).await;
+            }
+        }
         if frame_counter > 0 && frame_counter % 25 == 0 {
             if let Ok(refreshed_ori) = orientation.current_orientation().await {
                 current_orientation = refreshed_ori;
             }
-        }"""),
+        }
+        let active_display_hint = active_display_id.clone();"""),
+("        loop {\n            tokio::select! {",
+ """        loop {
+            let auth_deadline = hid_auth.as_ref().and_then(|a| if a.active { a.idle_deadline } else { None });
+            tokio::select! {"""),
+("                    if let Err(failure) = handle_control_command(command, None, 0,",
+ """                    if !matches!(command, ControlCommand::ReleaseAllInput) {
+                        if let Some(ref mut auth) = hid_auth {
+                            auth.ensure_active(active_display_hint.as_deref()).await;
+                        }
+                    }
+                    if let Err(failure) = handle_control_command(command, None, 0,"""),
+("                outcome = &mut capture => {",
+ """                _ = async {
+                    match auth_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if auth_deadline.is_some() => {
+                    if let Some(ref mut auth) = hid_auth {
+                        auth.stop_if_active().await;
+                    }
+                }
+                outcome = &mut capture => {"""),
 ("    cleanup_inputs(&mut cleanup, &mut universal_hid, keyboard_service_id, &mut indigo_hid).await;\n    result",
  """    cleanup_inputs(&mut cleanup, &mut universal_hid, keyboard_service_id, &mut indigo_hid).await;
-    if let Some(mut auth_stream) = hid_auth_stream.take() {
-        let _ = tokio::time::timeout(Duration::from_secs(2), auth_stream.client.stop_media_stream()).await;
+    if let Some(ref mut auth) = hid_auth {
+        auth.stop_if_active().await;
     }
     result"""),
 ('            let dimensions = capture_screenshot(readiness, adapter, handshake, emitter).await?;', '''            if frame_counter > 0 && frame_counter % 25 == 0 {

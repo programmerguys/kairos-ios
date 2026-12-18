@@ -237,7 +237,7 @@ struct ChatGPTSessionVault: Sendable {
     /// Returns `nil` silently if signed out or if the endpoint is temporarily unreachable.
     func fetchUsageQuota() async -> ChatGPTUsageQuota? {
         if let current = session, let expiry = current.expires, expiry.timeIntervalSinceNow < 90 {
-            try? await renew(current)
+            try? await renew(current, logoutOnFailure: false)
         }
         guard let current = session else { return nil }
         guard let url = URL(string: "https://chatgpt.com/backend-api/wham/usage") else { return nil }
@@ -257,7 +257,7 @@ struct ChatGPTSessionVault: Sendable {
         do {
             var (data, response) = try await http.data(for: makeRequest(for: current))
             if (response as? HTTPURLResponse)?.statusCode == 401 {
-                try? await renew(current)
+                try? await renew(current, logoutOnFailure: false)
                 guard let renewed = session else { return nil }
                 (data, response) = try await http.data(for: makeRequest(for: renewed))
             }
@@ -282,7 +282,7 @@ struct ChatGPTSessionVault: Sendable {
 
     // MARK: OAuth plumbing
 
-    private func post(_ path: String, _ values: [String: String], form: Bool = false) async throws -> [String: Any]? {
+    private func post(_ path: String, _ values: [String: String], form: Bool = false, logoutOnRefreshFailure: Bool = true) async throws -> [String: Any]? {
         var request = URLRequest(url: URL(string: issuer + path)!, timeoutInterval: 18)
         request.httpMethod = "POST"
         if form {
@@ -299,7 +299,9 @@ struct ChatGPTSessionVault: Sendable {
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if path.hasSuffix("deviceauth/token"), [403, 404].contains(status) { return nil }
         if values["grant_type"] == "refresh_token", [400, 401].contains(status) {
-            try logout()
+            if logoutOnRefreshFailure {
+                try logout()
+            }
             throw ChatGPTAccountError("ChatGPT 登录已过期，请重新登录")
         }
         guard status == 200, let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -339,13 +341,13 @@ struct ChatGPTSessionVault: Sendable {
         phase = .signedIn
     }
 
-    private func renew(_ old: ChatGPTSession) async throws {
+    private func renew(_ old: ChatGPTSession, logoutOnFailure: Bool = true) async throws {
         guard let refresh = old.refresh, !refresh.isEmpty else {
-            try logout()
+            if logoutOnFailure { try logout() }
             throw ChatGPTAccountError("ChatGPT 登录已过期，请重新登录")
         }
         guard let result = try await post("/oauth/token", ["grant_type": "refresh_token", "client_id": Self.clientID,
-                                                           "refresh_token": refresh]),
+                                                           "refresh_token": refresh], logoutOnRefreshFailure: logoutOnFailure),
               let access = result["access_token"] as? String, !access.isEmpty,
               session?.access == old.access else { throw ChatGPTAccountError("无法续期 ChatGPT 登录，请重试") }
         try save(result, access: access, accountID: old.accountID, previous: old)

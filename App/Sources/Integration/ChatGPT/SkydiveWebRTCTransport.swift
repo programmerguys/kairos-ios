@@ -204,6 +204,8 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
     private var renderer: SkydiveRenderer?
     private var viewport = (width: 720, height: 1560)
     private var sending = false
+    private var audioRecovery = AudioSessionRecoveryPolicy()
+    private var audioObservers: [NSObjectProtocol] = []
 
     // Telemetry counters
     private var pushedFramesSinceLastLog = 0
@@ -383,9 +385,12 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
         forward = Task { for await message in listener.stream { sink.yield(message) } }
 
         // Explicitly activate RTCAudioSession under lock and enable audio unit + mic track.
+        installAudioSessionObserversIfNeeded()
         configureRTCAudioSession(activate: true, enableAudio: true)
         mic.isEnabled = microphoneRequestedEnabled
         sending = true
+        audioRecovery.setSending(true)
+        audioRecovery.resume()
         connectedAt = Date()
         loggedFirstAudioTx = false
         loggedFirstAudioRx = false
@@ -412,6 +417,8 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
     /// microphone back immediately to other apps (e.g. WeChat IME voice input).
     func teardownSynchronously() {
         sending = false
+        audioRecovery.setSending(false)
+        removeAudioSessionObservers()
         statsTask?.cancel(); statsTask = nil
         forward?.cancel(); forward = nil
         events?.onStateChange = nil
@@ -429,6 +436,7 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
     /// Temporarily releases `RTCAudioSession` + `AVAudioSession` (e.g. when the user pauses a session)
     /// so other apps/keyboards can capture the microphone immediately.
     func suspendAudioSession() {
+        audioRecovery.suspend()
         microphone?.isEnabled = false
         onAudioLevel?(0)
         Self.releaseSystemAudioSessionNow()
@@ -436,9 +444,19 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
 
     /// Re-activates `RTCAudioSession` when resuming a paused WebRTC session.
     func resumeAudioSession() {
+        audioRecovery.resume()
         guard sending else { return }
         configureRTCAudioSession(activate: true, enableAudio: true)
         microphone?.isEnabled = microphoneRequestedEnabled
+    }
+
+    /// Called after DeviceHub finishes an on-demand `displayservice` HID-auth burst.
+    /// If iOS interrupted our audio session during the burst without delivering `.ended`,
+    /// re-activates `RTCAudioSession` cleanly.
+    func notifyHIDBurstCompleted() {
+        if case .recover(let reason) = audioRecovery.handlePostHIDBurstCheck() {
+            recoverAudioSession(reason: reason)
+        }
     }
 
     static func releaseSystemAudioSessionNow() {
@@ -523,6 +541,91 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
     }
 
     // MARK: - Private Audio & Stats Helpers
+
+    private func installAudioSessionObserversIfNeeded() {
+        #if os(iOS)
+        guard audioObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        let interruption = center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            let rawType = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
+            let rawOptions = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue ?? 0
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let type = rawType.flatMap(AVAudioSession.InterruptionType.init(rawValue:))
+                switch type {
+                case .began:
+                    self.audioRecovery.handleInterruptionBegan()
+                    KairosLog.warn(.audio, source: "SkydiveWebRTC", "AVAudioSession interruption began", metadata: [
+                        "route": self.currentAudioRouteSummary()
+                    ])
+                case .ended:
+                    let shouldResume = AVAudioSession.InterruptionOptions(rawValue: rawOptions).contains(.shouldResume)
+                    KairosLog.info(.audio, source: "SkydiveWebRTC", "AVAudioSession interruption ended", metadata: [
+                        "shouldResume": "\(shouldResume)",
+                        "route": self.currentAudioRouteSummary()
+                    ])
+                    if case .recover(let reason) = self.audioRecovery.handleInterruptionEnded() {
+                        self.recoverAudioSession(reason: reason)
+                    }
+                case nil:
+                    break
+                @unknown default:
+                    break
+                }
+            }
+        }
+        let routeChange = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            let rawReason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
+            Task { @MainActor [weak self] in
+                guard let self, self.sending else { return }
+                KairosLog.debug(.audio, source: "SkydiveWebRTC", "AVAudioSession route changed", metadata: [
+                    "reason": "\(rawReason)",
+                    "route": self.currentAudioRouteSummary()
+                ])
+            }
+        }
+        let mediaReset = center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                KairosLog.warn(.audio, source: "SkydiveWebRTC", "AVAudioSession media services reset")
+                if case .recover(let reason) = self.audioRecovery.handleMediaServicesReset() {
+                    self.recoverAudioSession(reason: reason)
+                }
+            }
+        }
+        audioObservers = [interruption, routeChange, mediaReset]
+        #endif
+    }
+
+    private func removeAudioSessionObservers() {
+        for observer in audioObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        audioObservers.removeAll()
+    }
+
+    private func recoverAudioSession(reason: String) {
+        guard sending else { return }
+        KairosLog.info(.audio, source: "SkydiveWebRTC", "Recovering RTCAudioSession", metadata: ["reason": reason])
+        let rtcAudio = RTCAudioSession.sharedInstance()
+        rtcAudio.lockForConfiguration()
+        rtcAudio.isAudioEnabled = false
+        rtcAudio.unlockForConfiguration()
+        configureRTCAudioSession(activate: true, enableAudio: true)
+        microphone?.isEnabled = microphoneRequestedEnabled
+    }
 
     private func configureRTCAudioSession(activate: Bool, enableAudio: Bool) {
         let rtcAudio = RTCAudioSession.sharedInstance()

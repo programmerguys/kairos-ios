@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.8] - 2026-12-19
+
+### Fixed
+- **Fixed silent microphone input (`micLevel = 0.00`) in v0.1.7 caused by always-on `displayservice` audio stream**:
+  - Real-device `kairos-diagnostics.jsonl` telemetry proved that holding `com.apple.coredevice.displayservice`'s audio+video media stream open permanently from launch (`autoConnect`) caused iOS `mediaserverd`/`AVConference` to hijack system audio and feed all-zero PCM silence to WebRTC's `VoiceProcessingIO` microphone track (`micLevel = 0.00`, Opus silence rate ~1.78 KB/s) despite `RTCAudioSession` reporting `active: true, audioEnabled: true`.
+  - Refactored `DeviceHubFFI`'s `run_png_input_probe` (`HidAuthSession`) to keep only the RSD `DisplayServiceClient` connected at idle (zero audio impact), attempt **video-only** `start_media_stream` first on-demand (4s timeout, prioritizing the active display ID) with a 1.2s burst-scoped fallback if needed, and log the exact mode and matched `display_id`.
+- **Fixed 90° mis-rotated touch coordinates on unfolded iPhone Duo (`LCD-1 2853×2007`)**:
+  - In PNG probe mode, `.screenshot` frames already carry displayed-orientation pixel dimensions (`2853×2007`), while `DeviceHubKit` synthesizes `.landscapeLeft` purely from `height < width`. `DeviceHubPhoneConnection.send(_:)` now skips redundant rotation mapping whenever the displayed image dimensions already match `meta.pixelSize`.
+- **Automatic WebRTC `RTCAudioSession` interruption recovery (`AudioSessionRecoveryPolicy`)**:
+  - Added `AVAudioSession` interruption, route-change, and media-services-reset observers in `SkydiveWebRTCTransport`, plus a debounced post-HID-burst recovery check (`1.6s` after the last HID command) so WebRTC microphone capture recovers immediately even if interrupted while backgrounded, while strictly never re-grabbing the mic when paused.
+- **Session lifecycle, auto-connect & real quota hardening**:
+  - `pauseSession()` now pauses `screenPump` frame pushing; `startSession()` guards「正在连接 Skydive…」against premature overwrite by `AgentLoop`'s initial `.listening` status.
+  - `autoConnectIfEligible` always releases `inFlight` if `connect()` exits early or throws, and `stopSession()` preserves an active loopback tunnel serving DeviceHub.
+  - `GeminiLiveDuplexBrain` now records positive `usageMetadata` deltas (preventing quadratic accumulation and duration double-billing), uses an `.ephemeral` uncached `URLSession` for `GeminiQuotaProbe`, and removes the hardcoded `$100` balance denominator in the Gemini card.
+  - `ChatGPTAccount.fetchUsageQuota()` no longer triggers `logout()` on passive refresh failure, and quota refresh timestamps only advance on non-transient results.
+
 ## [0.1.7] - 2026-12-19
 
 ### Fixed

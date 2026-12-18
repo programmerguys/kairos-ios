@@ -33,16 +33,33 @@ public enum GeminiQuotaProbe {
 
     public static func probe(
         apiKey: String,
-        session: URLSession = .shared
+        session: URLSession? = nil
     ) async -> GeminiKeyProbeStatus {
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .unconfigured }
-        var request = URLRequest(url: probeURL, timeoutInterval: 10)
+        let effectiveSession: URLSession
+        let ownsSession: Bool
+        if let session {
+            effectiveSession = session
+            ownsSession = false
+        } else {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            cfg.urlCache = nil
+            effectiveSession = URLSession(configuration: cfg)
+            ownsSession = true
+        }
+        defer {
+            if ownsSession {
+                effectiveSession.finishTasksAndInvalidate()
+            }
+        }
+        var request = URLRequest(url: probeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.httpMethod = "GET"
         request.setValue(trimmed, forHTTPHeaderField: "x-goog-api-key")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         do {
-            let (_, response) = try await session.data(for: request)
+            let (_, response) = try await effectiveSession.data(for: request)
             guard let http = response as? HTTPURLResponse else { return .unreachable }
             return parseResponse(statusCode: http.statusCode, headers: http.allHeaderFields)
         } catch {
@@ -215,6 +232,10 @@ public actor GeminiLiveDuplexBrain: LiveBrainProtocol {
     private var connectedAt: Date?
     private var receiveTask: Task<Void, Never>?
     private var billingTask: Task<Void, Never>?
+    private var hasReceivedUsageMetadata = false
+    private var lastReportedPromptTokens = 0
+    private var lastReportedCandidatesTokens = 0
+    private var lastReportedTotalTokens = 0
 
     public init(
         config: GeminiLiveDuplexConfig = .init(),
@@ -236,6 +257,10 @@ public actor GeminiLiveDuplexBrain: LiveBrainProtocol {
         }
         self.sessionConfig = configuration
         self.parser = ActionLineParser()
+        self.hasReceivedUsageMetadata = false
+        self.lastReportedPromptTokens = 0
+        self.lastReportedCandidatesTokens = 0
+        self.lastReportedTotalTokens = 0
 
         try await transport.connect(
             url: config.endpointURL,
@@ -373,6 +398,9 @@ public actor GeminiLiveDuplexBrain: LiveBrainProtocol {
                     return
                 }
                 guard let self, await self.isConnected else { return }
+                // Once real token usageMetadata is reported by Gemini, stop duration-based estimation
+                // to prevent double-billing.
+                if await self.hasReceivedUsageMetadata { continue }
                 let snap = await self.quotaLedger.charge(seconds: tick)
                 await self.emitBillingTick(snap)
             }
@@ -417,14 +445,22 @@ public actor GeminiLiveDuplexBrain: LiveBrainProtocol {
             let prompt = (usage["promptTokenCount"] as? Int) ?? (usage["promptTokenCount"] as? NSNumber)?.intValue ?? 0
             let candidates = (usage["candidatesTokenCount"] as? Int) ?? (usage["candidatesTokenCount"] as? NSNumber)?.intValue ?? 0
             let total = (usage["totalTokenCount"] as? Int) ?? (usage["totalTokenCount"] as? NSNumber)?.intValue ?? (prompt + candidates)
-            if prompt > 0 || candidates > 0 || total > 0 {
-                let tokens = ModalityTokens(textInput: prompt, textOutput: candidates)
+            // Gemini Live usageMetadata reports cumulative session totals; record only the positive delta.
+            let deltaPrompt = max(0, prompt - lastReportedPromptTokens)
+            let deltaCandidates = max(0, candidates - lastReportedCandidatesTokens)
+            let deltaTotal = max(deltaPrompt + deltaCandidates, total - lastReportedTotalTokens)
+            if prompt > lastReportedPromptTokens { lastReportedPromptTokens = prompt }
+            if candidates > lastReportedCandidatesTokens { lastReportedCandidatesTokens = candidates }
+            if total > lastReportedTotalTokens { lastReportedTotalTokens = total }
+            if deltaPrompt > 0 || deltaCandidates > 0 || deltaTotal > 0 {
+                hasReceivedUsageMetadata = true
+                let tokens = ModalityTokens(textInput: deltaPrompt, textOutput: deltaCandidates)
                 Task { [quotaLedger, continuation] in
                     let before = await quotaLedger.snapshot()
                     let after = await quotaLedger.recordUsage(
-                        promptTokens: prompt,
-                        candidatesTokens: candidates,
-                        totalTokens: total
+                        promptTokens: deltaPrompt,
+                        candidatesTokens: deltaCandidates,
+                        totalTokens: deltaTotal
                     )
                     let deltaCNY = max(0, (after.usedUSD - before.usedUSD) * after.usdToCNYRate)
                     continuation.yield(.usage(tokens: tokens, costCNYEst: deltaCNY))

@@ -120,6 +120,8 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     private var lastChatGPTQuotaRefreshAt: Date?
     private var lastGeminiProbeAt: Date?
     private var geminiProbeInFlight = false
+    private var connectingWebRTC = false
+    private var postHIDAudioRecoveryTask: Task<Void, Never>?
 
     private static let usdPerCNY = 1 / 7.25
 
@@ -250,7 +252,10 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             await live?.shutdown()
             await tts.stop()
         }
-        loopback.deactivate()
+        // Keep loopback alive if DeviceHub is actively connected or connecting; full teardown happens on app exit.
+        if !phoneLink.isReady && phoneLink.stage != .connecting {
+            loopback.deactivate()
+        }
         SkydiveWebRTCTransport.releaseSystemAudioSessionNow()
         try? audioSessionDeactivate()
         finishRecording()
@@ -470,8 +475,8 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         guard !isRefreshingChatGPTQuota else { return }
         isRefreshingChatGPTQuota = true
         defer { isRefreshingChatGPTQuota = false }
-        lastChatGPTQuotaRefreshAt = Date()
         if let quota = await account.fetchUsageQuota() {
+            lastChatGPTQuotaRefreshAt = Date()
             chatGPTUsageQuota = quota
         }
         await refreshQuotaDisplay()
@@ -487,10 +492,12 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         if force || lastGeminiProbeAt == nil || Date().timeIntervalSince(lastGeminiProbeAt ?? .distantPast) >= 60 {
             if !geminiProbeInFlight {
                 geminiProbeInFlight = true
-                lastGeminiProbeAt = Date()
+                defer { geminiProbeInFlight = false }
                 let status = await GeminiQuotaProbe.probe(apiKey: key)
                 geminiKeyStatus = status
-                geminiProbeInFlight = false
+                if status != .unreachable {
+                    lastGeminiProbeAt = Date()
+                }
             }
         }
         await refreshQuotaDisplay()
@@ -570,7 +577,20 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
                 "trigger": trigger.rawValue,
                 "tunnelMode": tunnelMode.rawValue
             ])
-            try? await hub.connect(deviceID: nil)
+            do {
+                try await hub.connect(deviceID: nil)
+                // If `connect` returned without entering an active state (e.g. skipped or failed synchronously),
+                // release `inFlight` so future foreground triggers are never permanently wedged.
+                if case .idle = hub.state {
+                    autoConnect.markFailedOrEnded()
+                } else if case .needsAction = hub.state {
+                    autoConnect.markFailedOrEnded()
+                } else if case .pairingRequired = hub.state {
+                    autoConnect.markFailedOrEnded()
+                }
+            } catch {
+                autoConnect.markFailedOrEnded()
+            }
         }
         #endif
     }
@@ -594,6 +614,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             )
             hub.onStateChange = { [weak self] state in self?.apply(phoneState: state) }
             hub.onStatusDetail = { [weak self] step in self?.apply(phoneStepDetail: step) }
+            hub.onHIDCommandSent = { [weak self] in self?.schedulePostHIDAudioRecovery() }
             deviceHub = hub
             if phoneDriver == nil { phoneDriver = hub }
             return hub
@@ -607,6 +628,16 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             return nil
         }
         #endif
+    }
+
+    private func schedulePostHIDAudioRecovery() {
+        postHIDAudioRecoveryTask?.cancel()
+        postHIDAudioRecoveryTask = Task { @MainActor [weak self] in
+            // Slightly longer than DeviceHub's 1.2s on-demand HID-auth idle teardown.
+            try? await Task.sleep(for: .milliseconds(1600))
+            guard !Task.isCancelled, let self, self.sessionActive else { return }
+            self.skydiveTransport?.notifyHIDBurstCompleted()
+        }
     }
 
     private func apply(phoneStepDetail step: String) {
@@ -723,7 +754,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             var lastSize: (Int, Int) = (0, 0)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(150))
-                guard let self, let transport, transport.isChannelOpen,
+                guard let self, self.sessionActive, let transport, transport.isChannelOpen,
                       let frame = self.deviceHub?.latestImage, frame.receivedAt > last else { continue }
                 last = frame.receivedAt
                 let w = frame.image.width, h = frame.image.height
@@ -770,6 +801,8 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             }
             setPhase(.acting(summary: "正在连接 Skydive…"))
             island.start(KairosLiveActivityController.contentState(for: .acting(summary: "正在连接 Skydive…"), brainName: selectedBrain.displayName, heard: ""))
+            connectingWebRTC = true
+            defer { connectingWebRTC = false }
             skydiveTransport?.resumeAudioSession()
             skydiveTransport?.setMicrophoneEnabled(!isMuted)
             let ok = await connectWebRTCBrainIfNeeded()
@@ -961,6 +994,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         let detail = status.detail
         switch status.phase {
         case .listening:
+            if connectingWebRTC { return }
             setPhase(.listening)
         case .thinking:
             setPhase(.thinking)
@@ -1172,9 +1206,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
                 } else {
                     spendText = geminiKeyStatus.badgeLabel
                 }
-                let referenceBudgetUSD = max(1.0, snapshot.initialCreditUSD)
-                let remainingRatio = max(0, min(1, (referenceBudgetUSD - snapshot.usedUSD) / referenceBudgetUSD))
-                let isLow = remainingRatio < 0.20 || {
+                let isLow: Bool = {
                     if case .rateLimited = geminiKeyStatus { return true }
                     if case .invalidKey = geminiKeyStatus { return true }
                     return false
@@ -1188,7 +1220,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
                     quota: KairosBrainQuota(
                         label: snapshot.usedUSD > 0 || snapshot.totalTokens > 0 ? "累计消耗" : "状态",
                         formattedSummary: spendText,
-                        progress: snapshot.usedUSD > 0 ? remainingRatio : nil,
+                        progress: nil,
                         isLow: isLow
                     ),
                     isLocalFree: option.isLocalFree

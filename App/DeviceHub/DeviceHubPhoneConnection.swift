@@ -82,6 +82,8 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         get { driver.onStatusDetail }
         set { driver.onStatusDetail = newValue }
     }
+    /// Fired after any synthetic HID command (touch, key, hardware button) is dispatched to DeviceHub.
+    var onHIDCommandSent: (@MainActor () -> Void)?
     var lastErrorDetail: String? { driver.lastErrorDetail }
 
     /// - Parameters:
@@ -166,25 +168,36 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         guard let session = driver.session, let frame = driver.latestFrame else { throw Failure.noSession }
         let meta = frame.metadata
         let displayW = frame.image.width, displayH = frame.image.height
-        let command = Self.nativeCommand(event, targetPixels: meta.pixelSize, orientation: meta.orientation)
+        // In PNG probe mode, `.screenshot` frames already carry displayed-orientation pixel dimensions
+        // (e.g. 2853×2007 on unfolded iPhone Duo LCD-1), while DeviceHubKit synthesizes `.landscapeLeft`
+        // purely from `height < width`. Avoid rotating an already-oriented screenshot by 90°.
+        let effectiveOrientation: ScreenOrientation =
+            (displayW == meta.pixelSize.width && displayH == meta.pixelSize.height)
+                ? .portrait
+                : meta.orientation
+        let command = Self.nativeCommand(event, targetPixels: meta.pixelSize, orientation: effectiveOrientation)
         KairosLog.info(.device, source: "DeviceHub", "HID send: \(Self.describeInput(event, width: displayW, height: displayH))", metadata: [
-            "ori": "\(meta.orientation)",
+            "ori": "\(effectiveOrientation)",
+            "rawOri": "\(meta.orientation)",
             "target": "\(meta.pixelSize.width)x\(meta.pixelSize.height)",
             "img": "\(displayW)x\(displayH)"
         ])
         try await session.command(command)
+        onHIDCommandSent?()
     }
 
     func pressHome() async throws {
         guard let session = driver.session else { throw Failure.noSession }
         KairosLog.info(.device, source: "DeviceHub", "HID pressHome")
         try await session.command(.buttonTap(.home))
+        onHIDCommandSent?()
     }
 
     func pressReturn() async throws {
         guard let session = driver.session else { throw Failure.noSession }
         KairosLog.info(.device, source: "DeviceHub", "HID pressReturn")
         try await session.command(.keyTap(.return, modifiers: []))
+        onHIDCommandSent?()
     }
 
     nonisolated static func describeInput(_ event: PhoneInputEvent, width: Int, height: Int) -> String {
