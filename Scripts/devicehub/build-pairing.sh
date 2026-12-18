@@ -126,6 +126,99 @@ fn pick_active_display_unique_id(value: &plist::Value) -> Option<String> {
     best_active.or(best_lit).or(best_primary)
 }
 
+/// Keeps a CoreDevice `displayservice` audio+video media stream alive during PNG probe mode.
+/// iOS's `dtuhidd` (`UniversalHidServiceClient`) silently drops ALL synthetic touch and keyboard
+/// HID reports unless a displayservice media stream is active. The RTP payload itself is discarded.
+struct HidAuthMediaStream {
+    client: DisplayServiceClient<Box<dyn idevice::ReadWrite>>,
+    _audio_udp: tcp::handle::UdpSocketHandle,
+    _video_udp: tcp::handle::UdpSocketHandle,
+}
+
+async fn start_hid_auth_media_stream(
+    adapter: &mut tcp::handle::AdapterHandle,
+    handshake: &mut RsdHandshake,
+) -> Option<HidAuthMediaStream> {
+    if !handshake.services.contains_key(DISPLAY_SERVICE) {
+        return None;
+    }
+    let mut display = stage(
+        MEDIA_START_TIMEOUT,
+        display_service_connection_failed(),
+        DisplayServiceClient::connect_rsd(adapter, handshake),
+    )
+    .await
+    .ok()?;
+    let audio_udp = adapter.bind_udp(0).await.ok()?;
+    let video_udp = adapter.bind_udp(0).await.ok()?;
+    let receiver_ip = adapter.host_ip().to_string();
+    let sender_ip = adapter.peer_ip().to_string();
+    let call_info = CallInfoBlob {
+        call_id: 0,
+        client_version: 1,
+        device_type: "Mac17,7".into(),
+        framework_version: "2205.3.1".into(),
+        os_version: "25F71".into(),
+        device_name: None,
+        audio_device_uid: None,
+    };
+    let client_session_id = uuid::Uuid::new_v4();
+    let audio_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+    let audio_offer = build_screen_audio_offer(&audio_call_id, &call_info).ok()?;
+    let audio_parameters = build_start_audio_parameters(
+        &receiver_ip,
+        audio_udp.local_port(),
+        &sender_ip,
+        AUDIO_SENDER_PORT,
+        audio_offer,
+        CLIENT_SUPPORTED_FEATURES,
+        client_session_id,
+    );
+    let _ = tokio::time::timeout(
+        MEDIA_START_TIMEOUT,
+        display.start_media_stream(audio_parameters),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    // Try primary display (1) first, then secondary/inner display (2) and default (0)
+    // so unfolded foldable devices (e.g. iPhone Duo LCD-1) also authenticate dtuhidd.
+    for display_id in [PRIMARY_DISPLAY_ID, 2, 0] {
+        let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+        let our_video_ssrc = nonzero_video_ssrc(uuid::Uuid::new_v4());
+        let Ok(video_offer) =
+            build_userspace_video_offer(&video_call_id, &call_info, our_video_ssrc)
+        else {
+            continue;
+        };
+        let video_parameters = build_start_video_parameters(
+            &receiver_ip,
+            video_udp.local_port(),
+            &sender_ip,
+            VIDEO_SENDER_PORT,
+            video_offer,
+            CLIENT_SUPPORTED_FEATURES,
+            display_id,
+            client_session_id,
+        );
+        if let Ok(Ok(_)) = tokio::time::timeout(
+            MEDIA_START_TIMEOUT,
+            display.start_media_stream(video_parameters),
+        )
+        .await
+        {
+            return Some(HidAuthMediaStream {
+                client: display,
+                _audio_udp: audio_udp,
+                _video_udp: video_udp,
+            });
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), display.stop_media_stream()).await;
+    None
+}
+
 async fn query_active_display_unique_id(
     provider: &mut impl RsdProvider,
     handshake: &RsdHandshake,
@@ -220,6 +313,15 @@ async fn read_dvt_probe_frame(
     emitter.screenshot(screenshot, dimensions)?;
     Ok(dimensions)
 }'''),
+("    let mut universal_hid = stage(INPUT_TIMEOUT, input_service_connection_failed(),",
+ """    // Open a displayservice media stream BEFORE enabling HID input so iOS's `dtuhidd`
+    // authentication gate allows synthetic touch & keyboard reports through.
+    let mut hid_auth_stream = start_hid_auth_media_stream(adapter, handshake).await;
+    let mut universal_hid = stage(INPUT_TIMEOUT, input_service_connection_failed(),"""),
+("    let initial_orientation = stage(INPUT_TIMEOUT, orientation_state_failed(),\n        orientation.current_orientation()).await?;",
+ "    let mut current_orientation = stage(INPUT_TIMEOUT, orientation_state_failed(),\n        orientation.current_orientation()).await?;"),
+("            update_geometry_orientation(&mut geometry, &initial_orientation)?;",
+ "            update_geometry_orientation(&mut geometry, &current_orientation)?;"),
 ("    let result = 'probe: loop {", """    // Prefer CoreDevice screencaptureservice targeting the currently active display
     // (critical on foldable iPhone Duo where primary LCD is off while inner LCD-1 is active),
     // and seamlessly fall back to DVT screenshot service if CoreDevice rejects capture.
@@ -227,7 +329,18 @@ async fn read_dvt_probe_frame(
     let mut active_display_id = query_active_display_unique_id(adapter, handshake).await;
     let mut frame_counter: u32 = 0;
     let mut consecutive_capture_failures: u32 = 0;
-    let result = 'probe: loop {"""),
+    let result = 'probe: loop {
+        if frame_counter > 0 && frame_counter % 25 == 0 {
+            if let Ok(refreshed_ori) = orientation.current_orientation().await {
+                current_orientation = refreshed_ori;
+            }
+        }"""),
+("    cleanup_inputs(&mut cleanup, &mut universal_hid, keyboard_service_id, &mut indigo_hid).await;\n    result",
+ """    cleanup_inputs(&mut cleanup, &mut universal_hid, keyboard_service_id, &mut indigo_hid).await;
+    if let Some(mut auth_stream) = hid_auth_stream.take() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), auth_stream.client.stop_media_stream()).await;
+    }
+    result"""),
 ('            let dimensions = capture_screenshot(readiness, adapter, handshake, emitter).await?;', '''            if frame_counter > 0 && frame_counter % 25 == 0 {
                 if let Some(refreshed) = query_active_display_unique_id(adapter, handshake).await {
                     active_display_id = Some(refreshed);

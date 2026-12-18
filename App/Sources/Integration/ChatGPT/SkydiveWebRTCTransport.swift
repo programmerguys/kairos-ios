@@ -404,6 +404,13 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
     }
 
     func disconnect() async {
+        teardownSynchronously()
+    }
+
+    /// Synchronous teardown safe to call from `applicationWillTerminate` or `disconnect()`:
+    /// closes the peer/channel, disables WebRTC's audio unit, and notifies iOS to hand the
+    /// microphone back immediately to other apps (e.g. WeChat IME voice input).
+    func teardownSynchronously() {
         sending = false
         statsTask?.cancel(); statsTask = nil
         forward?.cancel(); forward = nil
@@ -416,12 +423,33 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
         source = nil; capturer = nil; renderer = nil
         connectedAt = nil
         onAudioLevel?(0)
+        Self.releaseSystemAudioSessionNow()
+    }
 
+    /// Temporarily releases `RTCAudioSession` + `AVAudioSession` (e.g. when the user pauses a session)
+    /// so other apps/keyboards can capture the microphone immediately.
+    func suspendAudioSession() {
+        microphone?.isEnabled = false
+        onAudioLevel?(0)
+        Self.releaseSystemAudioSessionNow()
+    }
+
+    /// Re-activates `RTCAudioSession` when resuming a paused WebRTC session.
+    func resumeAudioSession() {
+        guard sending else { return }
+        configureRTCAudioSession(activate: true, enableAudio: true)
+        microphone?.isEnabled = microphoneRequestedEnabled
+    }
+
+    static func releaseSystemAudioSessionNow() {
         let rtcAudio = RTCAudioSession.sharedInstance()
         rtcAudio.lockForConfiguration()
         rtcAudio.isAudioEnabled = false
         try? rtcAudio.setActive(false)
         rtcAudio.unlockForConfiguration()
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        #endif
     }
 
     // MARK: Outgoing

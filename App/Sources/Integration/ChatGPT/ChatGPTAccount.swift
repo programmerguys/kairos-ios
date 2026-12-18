@@ -231,6 +231,55 @@ struct ChatGPTSessionVault: Sendable {
         return answer
     }
 
+    // MARK: Usage quota
+
+    /// Fetches the user's real ChatGPT weekly remaining quota from `backend-api/wham/usage`.
+    /// Returns `nil` silently if signed out or if the endpoint is temporarily unreachable.
+    func fetchUsageQuota() async -> ChatGPTUsageQuota? {
+        if let current = session, let expiry = current.expires, expiry.timeIntervalSinceNow < 90 {
+            try? await renew(current)
+        }
+        guard let current = session else { return nil }
+        guard let url = URL(string: "https://chatgpt.com/backend-api/wham/usage") else { return nil }
+
+        func makeRequest(for sess: ChatGPTSession) -> URLRequest {
+            var req = URLRequest(url: url, timeoutInterval: 12)
+            req.httpMethod = "GET"
+            req.setValue("Bearer " + sess.access, forHTTPHeaderField: "Authorization")
+            if let accountID = sess.accountID, !accountID.isEmpty {
+                req.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-Id")
+            }
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+            return req
+        }
+
+        do {
+            var (data, response) = try await http.data(for: makeRequest(for: current))
+            if (response as? HTTPURLResponse)?.statusCode == 401 {
+                try? await renew(current)
+                guard let renewed = session else { return nil }
+                (data, response) = try await http.data(for: makeRequest(for: renewed))
+            }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(status) else {
+                KairosLog.warn(.brain, source: "ChatGPTAccount", "Usage quota HTTP \(status)")
+                return nil
+            }
+            let parsed = ChatGPTUsageQuota.parse(from: data)
+            if let parsed {
+                KairosLog.info(.brain, source: "ChatGPTAccount", "Fetched ChatGPT usage quota", metadata: [
+                    "weeklyRemainingPct": "\(parsed.weeklyRemainingPercent)",
+                    "plan": parsed.planType ?? "unknown"
+                ])
+            }
+            return parsed
+        } catch {
+            KairosLog.warn(.brain, source: "ChatGPTAccount", "Usage quota fetch skipped: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
     // MARK: OAuth plumbing
 
     private func post(_ path: String, _ values: [String: String], form: Bool = false) async throws -> [String: Any]? {

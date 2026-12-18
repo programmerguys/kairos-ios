@@ -118,6 +118,12 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
 
     // MARK: Setup flow
 
+    /// Lightweight Keychain check: returns true if at least one paired device record exists,
+    /// without starting any tunnel or mutating connection state.
+    func hasSavedPairing() async -> Bool {
+        (try? await driver.savedDevices().isEmpty == false) ?? false
+    }
+
     /// Saved pairing -> connect. A missing pairing surfaces `.pairingRequired`.
     func connect(deviceID: String?) async throws { setup.connect(deviceID: deviceID) }
 
@@ -157,9 +163,16 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
     }
 
     func send(_ event: PhoneInputEvent) async throws {
-        guard let session = driver.session, let size = currentScreenSize else { throw Failure.noSession }
-        KairosLog.info(.device, source: "DeviceHub", "HID send: \(Self.describeInput(event, width: size.width, height: size.height))")
-        try await session.command(Self.nativeCommand(event, width: size.width, height: size.height))
+        guard let session = driver.session, let frame = driver.latestFrame else { throw Failure.noSession }
+        let meta = frame.metadata
+        let displayW = frame.image.width, displayH = frame.image.height
+        let command = Self.nativeCommand(event, targetPixels: meta.pixelSize, orientation: meta.orientation)
+        KairosLog.info(.device, source: "DeviceHub", "HID send: \(Self.describeInput(event, width: displayW, height: displayH))", metadata: [
+            "ori": "\(meta.orientation)",
+            "target": "\(meta.pixelSize.width)x\(meta.pixelSize.height)",
+            "img": "\(displayW)x\(displayH)"
+        ])
+        try await session.command(command)
     }
 
     func pressHome() async throws {
@@ -189,14 +202,34 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
 
     // MARK: Mapping
 
-    /// Kairos' fractional input events -> DeviceHub commands in target pixels.
-    nonisolated static func nativeCommand(_ event: PhoneInputEvent, width: Int, height: Int) -> DeviceCommand {
-        let maxX = Double(max(0, width - 1))
-        let maxY = Double(max(0, height - 1))
+    /// Kairos' fractional input events (in displayed screenshot space) -> DeviceHub commands in
+    /// native portrait digitizer pixel space, respecting `ScreenOrientation` (e.g. rotated / Duo unfolded).
+    nonisolated static func nativeCommand(
+        _ event: PhoneInputEvent,
+        targetPixels: PixelSize,
+        orientation: ScreenOrientation
+    ) -> DeviceCommand {
+        let oriented = orientation.orientedSize(for: targetPixels)
+        let viewport = Viewport(
+            origin: Point2D(x: 0, y: 0),
+            size: Size2D(width: Double(max(1, oriented.width)), height: Double(max(1, oriented.height)))
+        )
         func point(_ x: Double, _ y: Double) -> TargetPixelPoint {
-            TargetPixelPoint(
-                x: min(maxX, max(0, x * Double(width))),
-                y: min(maxY, max(0, y * Double(height)))
+            let clampedX = min(1, max(0, x))
+            let clampedY = min(1, max(0, y))
+            if let mapped = RemoteCoordinateMapper.map(
+                Point2D(x: clampedX * viewport.size.width, y: clampedY * viewport.size.height),
+                in: viewport,
+                targetPixels: targetPixels,
+                orientation: orientation
+            ) {
+                return mapped.point
+            }
+            let maxX = Double(max(0, targetPixels.width - 1))
+            let maxY = Double(max(0, targetPixels.height - 1))
+            return TargetPixelPoint(
+                x: min(maxX, max(0, clampedX * maxX)),
+                y: min(maxY, max(0, clampedY * maxY))
             )
         }
         switch event {
@@ -207,6 +240,11 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         case let .character(character): return .keyTap(.character(character), modifiers: [])
         case .releaseAll: return .releaseAllInput
         }
+    }
+
+    /// Backwards-compatible portrait overload.
+    nonisolated static func nativeCommand(_ event: PhoneInputEvent, width: Int, height: Int) -> DeviceCommand {
+        nativeCommand(event, targetPixels: PixelSize(width: max(1, width), height: max(1, height)), orientation: .portrait)
     }
 
     nonisolated static func encodePNG(_ image: CGImage) -> Data? {

@@ -1,10 +1,92 @@
 import Foundation
 
-/// Transparent real-time quota ledger for Google `gemini-live-duplex-1`.
+/// Real-time status of the user's configured Gemini API key (never fabricated).
+public enum GeminiKeyProbeStatus: Equatable, Sendable, Codable {
+    case unconfigured
+    case unchecked
+    case verified(rateLimitRemaining: Int?, rateLimitLimit: Int?)
+    case rateLimited(retryAfterSeconds: Int?)
+    case invalidKey
+    case unreachable
+
+    public var badgeLabel: String {
+        switch self {
+        case .unconfigured: return "未配置 Key"
+        case .unchecked: return "待校验"
+        case .verified(let rem, let lim):
+            if let rem, let lim, lim > 0 {
+                return "已校验 · \(rem)/\(lim)"
+            }
+            return "已校验"
+        case .rateLimited: return "限流中"
+        case .invalidKey: return "Key 无效"
+        case .unreachable: return "暂不可达"
+        }
+    }
+}
+
+/// Real Gemini API key probe (`GET /v1beta/models?pageSize=1`).
+/// Google AI Studio API keys do not expose a billing balance endpoint, so Kairos
+/// probes key validity and `x-ratelimit-*` headers honestly instead of fabricating balances.
+public enum GeminiQuotaProbe {
+    public static let probeURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1")!
+
+    public static func probe(
+        apiKey: String,
+        session: URLSession = .shared
+    ) async -> GeminiKeyProbeStatus {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .unconfigured }
+        var request = URLRequest(url: probeURL, timeoutInterval: 10)
+        request.httpMethod = "GET"
+        request.setValue(trimmed, forHTTPHeaderField: "x-goog-api-key")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { return .unreachable }
+            return parseResponse(statusCode: http.statusCode, headers: http.allHeaderFields)
+        } catch {
+            return .unreachable
+        }
+    }
+
+    public static func parseResponse(
+        statusCode: Int,
+        headers: [AnyHashable: Any]
+    ) -> GeminiKeyProbeStatus {
+        var lower: [String: String] = [:]
+        for (k, v) in headers {
+            lower[String(describing: k).lowercased()] = String(describing: v)
+        }
+        func headerInt(_ keys: [String]) -> Int? {
+            for key in keys {
+                if let raw = lower[key], let n = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    return n
+                }
+            }
+            return nil
+        }
+        switch statusCode {
+        case 200..<300:
+            let rem = headerInt(["x-ratelimit-remaining-requests", "x-ratelimit-remaining", "x-ratelimit-remaining-tokens"])
+            let lim = headerInt(["x-ratelimit-limit-requests", "x-ratelimit-limit", "x-ratelimit-limit-tokens"])
+            return .verified(rateLimitRemaining: rem, rateLimitLimit: lim)
+        case 400, 401, 403:
+            return .invalidKey
+        case 429:
+            let retry = headerInt(["retry-after"])
+            return .rateLimited(retryAfterSeconds: retry)
+        default:
+            return .unreachable
+        }
+    }
+}
+
+/// Transparent real-time usage ledger for Google `gemini-live-duplex-1`.
 ///
-/// Tracks per-second billing at `$0.105/min` (`$0.00175/sec`) and deducts in real time
-/// from the `$100` credit pool. Obeys the 0-hard-cutoff rule: it reports usage and
-/// remaining credit transparently without ever forcibly terminating a session.
+/// Tracks real `usageMetadata` tokens and active duplex duration, computing real estimated USD
+/// spend against an optional user-visible reference budget without ever fabricating balances or
+/// forcibly terminating a session.
 public actor GeminiQuotaLedger {
     public struct Snapshot: Sendable, Equatable, Codable {
         public let initialCreditUSD: Double
@@ -13,6 +95,9 @@ public actor GeminiQuotaLedger {
         public let usedUSD: Double
         public let remainingUSD: Double
         public let usdToCNYRate: Double
+        public let promptTokens: Int
+        public let candidatesTokens: Int
+        public let totalTokens: Int
 
         public var usedCNYEst: Double {
             usedUSD * usdToCNYRate
@@ -25,6 +110,9 @@ public actor GeminiQuotaLedger {
 
     private var usedSeconds: Double = 0
     private var usedUSD: Double = 0
+    private var promptTokens: Int = 0
+    private var candidatesTokens: Int = 0
+    private var totalTokens: Int = 0
 
     public init(
         initialCreditUSD: Double = 100.0,
@@ -45,6 +133,28 @@ public actor GeminiQuotaLedger {
         return snapshot()
     }
 
+    /// Accumulates real token counts from Gemini `usageMetadata` and adds token-based USD cost.
+    /// Default rates: `$0.50 / 1M` input tokens, `$2.00 / 1M` output tokens (Gemini Flash Live reference).
+    @discardableResult
+    public func recordUsage(
+        promptTokens: Int,
+        candidatesTokens: Int,
+        totalTokens: Int? = nil,
+        inputPricePer1MUSD: Double = 0.50,
+        outputPricePer1MUSD: Double = 2.00
+    ) -> Snapshot {
+        let p = max(0, promptTokens)
+        let c = max(0, candidatesTokens)
+        let t = max(p + c, totalTokens ?? (p + c))
+        self.promptTokens += p
+        self.candidatesTokens += c
+        self.totalTokens += t
+        let tokenCostUSD = (Double(p) / 1_000_000.0) * inputPricePer1MUSD
+            + (Double(c) / 1_000_000.0) * outputPricePer1MUSD
+        usedUSD += tokenCostUSD
+        return snapshot()
+    }
+
     public func snapshot() -> Snapshot {
         Snapshot(
             initialCreditUSD: initialCreditUSD,
@@ -52,13 +162,19 @@ public actor GeminiQuotaLedger {
             usedSeconds: usedSeconds,
             usedUSD: usedUSD,
             remainingUSD: initialCreditUSD - usedUSD,
-            usdToCNYRate: usdToCNYRate
+            usdToCNYRate: usdToCNYRate,
+            promptTokens: promptTokens,
+            candidatesTokens: candidatesTokens,
+            totalTokens: totalTokens
         )
     }
 
     public func reset() {
         usedSeconds = 0
         usedUSD = 0
+        promptTokens = 0
+        candidatesTokens = 0
+        totalTokens = 0
     }
 }
 
@@ -296,6 +412,25 @@ public actor GeminiLiveDuplexBrain: LiveBrainProtocol {
 
     private func handleServerEvent(_ data: Data) {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+
+        if let usage = json["usageMetadata"] as? [String: Any] {
+            let prompt = (usage["promptTokenCount"] as? Int) ?? (usage["promptTokenCount"] as? NSNumber)?.intValue ?? 0
+            let candidates = (usage["candidatesTokenCount"] as? Int) ?? (usage["candidatesTokenCount"] as? NSNumber)?.intValue ?? 0
+            let total = (usage["totalTokenCount"] as? Int) ?? (usage["totalTokenCount"] as? NSNumber)?.intValue ?? (prompt + candidates)
+            if prompt > 0 || candidates > 0 || total > 0 {
+                let tokens = ModalityTokens(textInput: prompt, textOutput: candidates)
+                Task { [quotaLedger, continuation] in
+                    let before = await quotaLedger.snapshot()
+                    let after = await quotaLedger.recordUsage(
+                        promptTokens: prompt,
+                        candidatesTokens: candidates,
+                        totalTokens: total
+                    )
+                    let deltaCNY = max(0, (after.usedUSD - before.usedUSD) * after.usdToCNYRate)
+                    continuation.yield(.usage(tokens: tokens, costCNYEst: deltaCNY))
+                }
+            }
+        }
 
         if let serverContent = json["serverContent"] as? [String: Any] {
             if let modelTurn = serverContent["modelTurn"] as? [String: Any],

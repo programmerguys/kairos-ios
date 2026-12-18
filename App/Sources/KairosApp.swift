@@ -1,13 +1,43 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+#if canImport(UIKit)
+final class KairosAppDelegate: NSObject, UIApplicationDelegate {
+    @MainActor static var onWillTerminate: (() -> Void)?
+
+    func applicationWillTerminate(_ application: UIApplication) {
+        MainActor.assumeIsolated {
+            Self.onWillTerminate?()
+        }
+    }
+}
+#endif
 
 @main
 struct KairosApp: App {
+    #if canImport(UIKit)
+    @UIApplicationDelegateAdaptor(KairosAppDelegate.self) private var appDelegate
+    #endif
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var coordinator = KairosAppCoordinator()
 
     var body: some Scene {
         WindowGroup {
             KairosHomeView(viewModel: coordinator, initialDrawer: LaunchOptions.initialDrawer,
                            expandDrawerSections: LaunchOptions.expandDrawerSections)
+                .task {
+                    #if canImport(UIKit)
+                    KairosAppDelegate.onWillTerminate = { [weak coordinator] in
+                        coordinator?.handleAppWillTerminate()
+                    }
+                    #endif
+                    await coordinator.bootstrap()
+                }
+                .onChange(of: scenePhase) { _, newPhase in
+                    coordinator.handleScenePhaseChange(newPhase)
+                }
         }
     }
 }

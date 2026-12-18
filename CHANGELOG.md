@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.7] - 2026-12-19
+
+### Fixed
+- **Fixed silent HID touch/swipe drop on iPhone Duo (`dtuhidd` authentication gate + orientation mapping)**:
+  - iOS's `dtuhidd` (`com.apple.coredevice.hid.universalhidservice`) silently drops all synthetic touch and keyboard reports unless a `com.apple.coredevice.displayservice` media stream is active (whereas `IndigoHidClient` Home button bypassed that gate). `DeviceHubFFI`'s `run_png_input_probe` now starts and holds open a lightweight `DisplayServiceClient` audio+video media stream (trying display IDs `1`, `2`, `0` and discarding RTP) for the lifetime of the session, and refreshes device orientation periodically.
+  - `DeviceHubPhoneConnection.nativeCommand` now maps displayed fractional coordinates through `RemoteCoordinateMapper` using `frame.metadata.pixelSize` and `frame.metadata.orientation`, preventing coordinate rotation offsets and `.invalidCoordinate` rejections on landscape / unfolded iPhone Duo screens.
+- **Clean microphone & Dynamic Island release on app termination and pause**:
+  - Wired `UIApplicationDelegateAdaptor` (`applicationWillTerminate`) to synchronously disable `RTCAudioSession`, call `AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])`, stop any embedded tunnel, and end all active `Activity<KairosActivityAttributes>` instances with `.immediate` dismissal (bounded 0.8s wait) so Dynamic Island never lingers and WeChat IME / third-party voice input regains the mic immediately.
+  - Cold start also clears any stale Live Activities from prior force-quits, and pausing/stopping a session releases `RTCAudioSession` + `AVAudioSession` immediately.
+
+### Added
+- **Zero-touch automatic loopback connection on launch & foreground resume (`PhoneAutoConnectController`)**:
+  - When the device already has a saved pairing, Kairos automatically connects on app launch (`bootstrap()`) using the saved dual-channel loopback mode, and silently reconnects on foreground resume (`scenePhase == .active`) with re-entrancy protection and exponential backoff.
+  - Manually tapping「断开」pauses auto-reconnect until the user taps「连接」/「配对」or relaunches the app; all triggers and outcomes are logged to `KairosLogStore`.
+- **Real ChatGPT weekly remaining quota & real Gemini key/usage readout**:
+  - Fetches real ChatGPT weekly remaining percentage and reset time from `https://chatgpt.com/backend-api/wham/usage` using the signed-in OAuth session (throttled on drawer open, with manual tap-to-refresh) and renders a restrained 4pt ink progress bar (orange only when `< 20%`).
+  - Removed the placeholder `$100` balance on the Gemini card: now probes `GET /v1beta/models?pageSize=1` for real key validity / rate-limit headers, accumulates real `usageMetadata` tokens and USD spend, and shows `未配置 Key` when no key is stored.
+
 ## [0.1.6] - 2026-12-19
 
 ### Fixed

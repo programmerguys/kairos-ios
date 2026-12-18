@@ -32,12 +32,42 @@ final class KairosLiveActivityController {
     }
 
     func end(_ final: KairosActivityAttributes.ContentState? = nil) {
-        guard let activity else { return }
         self.activity = nil
         lastState = nil
         let content = final.map { ActivityContent(state: $0, staleDate: nil) }
-        let id = activity.id
-        Task.detached { await Self.live(id)?.end(content, dismissalPolicy: .after(.now + 4)) }
+        Task.detached {
+            for active in Activity<KairosActivityAttributes>.activities {
+                await active.end(content, dismissalPolicy: .immediate)
+            }
+        }
+    }
+
+    /// Cleans up any Live Activities left behind by a prior force-quit or crash.
+    func endAllStaleActivities() {
+        activity = nil
+        lastState = nil
+        Task.detached {
+            for active in Activity<KairosActivityAttributes>.activities {
+                await active.end(nil, dismissalPolicy: .immediate)
+            }
+        }
+    }
+
+    /// Synchronously (with bounded timeout) ends every active Live Activity during
+    /// `applicationWillTerminate` so the Dynamic Island never lingers after the user swipes Kairos away.
+    func endAllImmediatelyForTermination(maxWaitSeconds: TimeInterval = 0.8) {
+        activity = nil
+        lastState = nil
+        let activeCount = Activity<KairosActivityAttributes>.activities.count
+        guard activeCount > 0 else { return }
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached(priority: .userInitiated) {
+            for active in Activity<KairosActivityAttributes>.activities {
+                await active.end(nil, dismissalPolicy: .immediate)
+            }
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + maxWaitSeconds)
     }
 
     /// `Activity` is not Sendable; look it up again on the task that awaits it.

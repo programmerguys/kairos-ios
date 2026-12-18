@@ -91,6 +91,7 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
                 .padding(.bottom, 32)
             }
             .onAppear {
+                viewModel.refreshQuotas(force: false)
                 // Screenshot/review aid: `-kairos-drawer-anchor voice` scrolls to that group.
                 let args = ProcessInfo.processInfo.arguments
                 if let i = args.firstIndex(of: "-kairos-drawer-anchor"), i + 1 < args.count {
@@ -158,6 +159,7 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
                             .font(KairosTypography.microBadge)
                             .foregroundStyle(KairosTheme.statusError)
                     }
+                    chatGPTWeeklyQuotaRow
                 case .awaitingDeviceCode(let code):
                     VStack(alignment: .leading, spacing: 10) {
                         Text(code)
@@ -220,6 +222,62 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
                         .background(KairosTheme.controlFill, in: Capsule())
                     }
                 }
+            }
+        }
+    }
+
+    private var chatGPTWeeklyQuotaRow: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Divider().overlay(KairosTheme.hairlineStroke)
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("周剩余额度")
+                    .font(KairosTypography.microBadge)
+                    .foregroundStyle(KairosTheme.textTertiary)
+
+                if let quota = viewModel.chatGPTUsageQuota {
+                    Text("\(quota.weeklyRemainingPercent)%")
+                        .font(KairosTypography.metricMono)
+                        .foregroundStyle(quota.isLow ? KairosTheme.accentOrange : KairosTheme.textPrimary)
+
+                    if let resetLabel = quota.formattedResetLabel() {
+                        Text("· \(resetLabel)")
+                            .font(KairosTypography.microBadge)
+                            .foregroundStyle(KairosTheme.textTertiary)
+                            .lineLimit(1)
+                    }
+                } else {
+                    Text(viewModel.isRefreshingChatGPTQuota ? "刷新中…" : "暂不可用")
+                        .font(KairosTypography.microBadge)
+                        .foregroundStyle(KairosTheme.textTertiary)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    viewModel.refreshQuotas(force: true)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(KairosTheme.textTertiary)
+                        .opacity(viewModel.isRefreshingChatGPTQuota ? 0.45 : 1.0)
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isRefreshingChatGPTQuota)
+                .accessibilityLabel("刷新 ChatGPT 周剩余额度")
+            }
+
+            if let quota = viewModel.chatGPTUsageQuota {
+                GeometryReader { barGeo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(KairosTheme.controlFill)
+                        Capsule()
+                            .fill(quota.isLow ? KairosTheme.accentOrange : KairosTheme.ink)
+                            .frame(width: max(4, barGeo.size.width * quota.progress))
+                    }
+                }
+                .frame(height: 4)
             }
         }
     }
@@ -382,28 +440,32 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
 
                 Spacer(minLength: 0)
 
-                // Gemini Live Duplex 1: Monospaced numeric quota bar
+                // Real quota / usage readout (unified 4pt ink bar; orange only when <20% or limited)
                 if let quota = brain.quota {
                     VStack(alignment: .leading, spacing: 5) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text("额度")
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text(quota.label)
                                 .font(KairosTypography.microBadge)
                                 .foregroundStyle(KairosTheme.textTertiary)
-                            Spacer()
+                            Spacer(minLength: 2)
                             Text(quota.formattedSummary)
                                 .font(KairosTypography.metricMono)
-                                .foregroundStyle(KairosTheme.textPrimary)
+                                .foregroundStyle(quota.isLow ? KairosTheme.accentOrange : KairosTheme.textPrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                         }
-                        GeometryReader { barGeo in
-                            ZStack(alignment: .leading) {
-                                Capsule()
-                                    .fill(KairosTheme.controlFill)
-                                Capsule()
-                                    .fill(isSelected ? KairosTheme.accentOrange : KairosTheme.ink.opacity(0.65))
-                                    .frame(width: barGeo.size.width * quota.progress)
+                        if let progress = quota.progress {
+                            GeometryReader { barGeo in
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(KairosTheme.controlFill)
+                                    Capsule()
+                                        .fill(quota.isLow ? KairosTheme.accentOrange : KairosTheme.ink)
+                                        .frame(width: max(4, barGeo.size.width * progress))
+                                }
                             }
+                            .frame(height: 4)
                         }
-                        .frame(height: 4)
                     }
                 } else {
                     HStack(spacing: 6) {
@@ -475,6 +537,10 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
                 Text(viewModel.tunnelMode.subtitle)
                     .font(KairosTypography.cardSubtitle)
                     .foregroundStyle(KairosTheme.textSecondary)
+
+                Text("当前状态：\(viewModel.phoneLink.summary) · 启动后将自动按此模式连接已配对设备")
+                    .font(KairosTypography.microBadge)
+                    .foregroundStyle(KairosTheme.textTertiary)
 
                 if viewModel.tunnelMode == .externalProxyRules || viewModel.tunnelMode == .autoCompatibleProxy {
                     HStack {

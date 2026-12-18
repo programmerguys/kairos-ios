@@ -77,21 +77,23 @@ public enum KairosBrainID: String, CaseIterable, Identifiable, Codable, Sendable
 }
 
 public struct KairosBrainQuota: Equatable, Sendable {
-    public let remainingUSD: Double
-    public let totalUSD: Double
+    public let label: String
+    public let formattedSummary: String
+    /// Optional 0...1 fill ratio for a restrained 4pt progress bar (`nil` hides the bar).
+    public let progress: Double?
+    /// True when remaining quota is critically low (<20%), switching bar tint to accent orange.
+    public let isLow: Bool
 
-    public init(remainingUSD: Double, totalUSD: Double) {
-        self.remainingUSD = remainingUSD
-        self.totalUSD = totalUSD
-    }
-
-    public var progress: Double {
-        guard totalUSD > 0 else { return 0 }
-        return min(max(remainingUSD / totalUSD, 0), 1)
-    }
-
-    public var formattedSummary: String {
-        String(format: "$%.2f / $%.0f", remainingUSD, totalUSD)
+    public init(
+        label: String,
+        formattedSummary: String,
+        progress: Double? = nil,
+        isLow: Bool = false
+    ) {
+        self.label = label
+        self.formattedSummary = formattedSummary
+        self.progress = progress.map { min(max($0, 0), 1) }
+        self.isLow = isLow
     }
 }
 
@@ -140,8 +142,8 @@ public struct KairosBrainOption: Identifiable, Equatable, Sendable {
             id: .geminiLiveDuplex,
             displayName: "Gemini Live Duplex 1",
             shortSubtitle: "全双工原生视觉流",
-            badge: "额度",
-            quota: KairosBrainQuota(remainingUSD: 84.60, totalUSD: 100.0)
+            badge: "实时",
+            quota: KairosBrainQuota(label: "Key", formattedSummary: "未配置 Key", progress: nil)
         ),
         KairosBrainOption(
             id: .macMiniLocal,
@@ -369,6 +371,9 @@ public protocol KairosViewModelProtocol: ObservableObject {
 
     // ChatGPT account (Skydive realtime) and the real-device link
     var chatGPTAccount: KairosChatGPTAccountState { get }
+    var chatGPTUsageQuota: ChatGPTUsageQuota? { get }
+    var isRefreshingChatGPTQuota: Bool { get }
+    var geminiKeyStatus: GeminiKeyProbeStatus { get }
     var phoneLink: KairosPhoneLinkStatus { get }
 
     // Real-time diagnostic logs (HaiPro OS style console)
@@ -396,6 +401,7 @@ public protocol KairosViewModelProtocol: ObservableObject {
     func signInChatGPT(usingDeviceCode: Bool)
     func cancelChatGPTSignIn()
     func signOutChatGPT()
+    func refreshQuotas(force: Bool)
     func pairPhone()
     func connectPhone()
     func disconnectPhone()
@@ -440,6 +446,13 @@ public final class MockKairosViewModel: KairosViewModelProtocol {
 
     @Published public var apiKeySlots: [KairosAPIKeySlot]
     @Published public var chatGPTAccount: KairosChatGPTAccountState = .signedIn
+    @Published public var chatGPTUsageQuota: ChatGPTUsageQuota? = ChatGPTUsageQuota(
+        weeklyRemainingPercent: 82,
+        weeklyResetAt: Date().addingTimeInterval(3 * 86_400),
+        planType: "plus"
+    )
+    @Published public var isRefreshingChatGPTQuota = false
+    @Published public var geminiKeyStatus: GeminiKeyProbeStatus = .verified(rateLimitRemaining: nil, rateLimitLimit: nil)
     @Published public var phoneLink = KairosPhoneLinkStatus(stage: .ready, detail: "iPhone · 开发者服务已就绪")
     @Published public var diagnosticLogs: [KairosLogEntry] = [
         KairosLogEntry(category: .device, level: .info, source: "DeviceHub", message: "开发者服务已就绪", metadata: ["resolution": "1206x2622"]),
@@ -654,8 +667,11 @@ public final class MockKairosViewModel: KairosViewModelProtocol {
 
     public func signOutChatGPT() {
         chatGPTAccount = .signedOut
+        chatGPTUsageQuota = nil
         showTransientHint("已退出 ChatGPT")
     }
+
+    public func refreshQuotas(force: Bool) {}
 
     public func pairPhone() {
         phoneLink = KairosPhoneLinkStatus(stage: .pairing, detail: "在 设置 ▸ 隐私与安全性 ▸ 开发者模式 中输入配对码",

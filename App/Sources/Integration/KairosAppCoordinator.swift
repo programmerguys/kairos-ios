@@ -52,6 +52,9 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     @Published private(set) var recentCostEntries: [KairosCostLedgerEntry] = []
     @Published private(set) var apiKeySlots: [KairosAPIKeySlot] = []
     @Published private(set) var chatGPTAccount: KairosChatGPTAccountState = .signedOut
+    @Published private(set) var chatGPTUsageQuota: ChatGPTUsageQuota?
+    @Published private(set) var isRefreshingChatGPTQuota = false
+    @Published private(set) var geminiKeyStatus: GeminiKeyProbeStatus = .unconfigured
     @Published private(set) var phoneLink: KairosPhoneLinkStatus = .idle
     @Published private(set) var diagnosticLogs: [KairosLogEntry] = []
 
@@ -112,6 +115,11 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     private var recordingStarting = false
     private let defaults: UserDefaults
     private var logSubscriptionID: UUID?
+    private let autoConnect = PhoneAutoConnectController()
+    private var didBootstrap = false
+    private var lastChatGPTQuotaRefreshAt: Date?
+    private var lastGeminiProbeAt: Date?
+    private var geminiProbeInFlight = false
 
     private static let usdPerCNY = 1 / 7.25
 
@@ -138,7 +146,39 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             "brain": selectedBrainID.rawValue,
             "tunnelMode": tunnelMode.rawValue
         ])
-        Task { await refreshQuota() }
+        Task { await refreshQuotaDisplay() }
+    }
+
+    /// Called once when the root scene mounts: cleans up any stale Dynamic Island from a prior
+    /// force-quit, silently auto-connects loopback if paired, and fetches real account quotas.
+    func bootstrap() async {
+        guard !didBootstrap else { return }
+        didBootstrap = true
+        island.endAllStaleActivities()
+        await autoConnectIfEligible(trigger: .launch)
+        await refreshQuotas(force: false)
+    }
+
+    /// Called when SwiftUI `scenePhase` changes. Reconnects loopback silently on foreground resume
+    /// if paired, not manually disconnected, and currently dropped.
+    func handleScenePhaseChange(_ phase: ScenePhase) {
+        guard didBootstrap, phase == .active else { return }
+        Task { [weak self] in
+            await self?.autoConnectIfEligible(trigger: .foreground)
+        }
+    }
+
+    /// Synchronous teardown called from `UIApplicationDelegate.applicationWillTerminate`:
+    /// releases `RTCAudioSession` + `AVAudioSession` immediately so other apps (e.g. WeChat IME)
+    /// regain the microphone, dismisses all Live Activities within 0.8s, and stops any embedded tunnel.
+    func handleAppWillTerminate() {
+        KairosLog.info(.loop, source: "Coordinator", "App will terminate: releasing audio, Live Activity & tunnel")
+        sessionActive = false
+        listener.stop()
+        skydiveTransport?.teardownSynchronously()
+        SkydiveWebRTCTransport.releaseSystemAudioSessionNow()
+        loopback.deactivate()
+        island.endAllImmediatelyForTermination(maxWaitSeconds: 0.8)
     }
 
     deinit {
@@ -203,12 +243,15 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         pumps.removeAll()
         screenPump?.cancel()
         screenPump = nil
+        skydiveTransport?.teardownSynchronously()
+        skydiveTransport = nil
         Task {
             await loop?.stop()
             await live?.shutdown()
             await tts.stop()
         }
         loopback.deactivate()
+        SkydiveWebRTCTransport.releaseSystemAudioSessionNow()
         try? audioSessionDeactivate()
         finishRecording()
         island.end(KairosLiveActivityController.contentState(for: .idle, brainName: selectedBrain.displayName, heard: ""))
@@ -346,6 +389,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             refreshKeySlots()
             hint("已写入 Keychain")
             if slotID == "fish_audio" { Task { await applyTTSMode() } }
+            if slotID == "gemini" { Task { await refreshGeminiQuota(force: true) } }
         } catch {
             hint(error.localizedDescription)
         }
@@ -356,6 +400,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             try secrets.delete(slot: slotID)
             refreshKeySlots()
             hint("已从 Keychain 移除")
+            if slotID == "gemini" { Task { await refreshGeminiQuota(force: true) } }
         } catch {
             hint(error.localizedDescription)
         }
@@ -370,7 +415,10 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             do {
                 if usingDeviceCode { try await self.account.loginWithDeviceCode() }
                 else { try await self.account.loginWithBrowser() }
-                if self.account.signedIn { self.hint("ChatGPT 已登录") }
+                if self.account.signedIn {
+                    self.hint("ChatGPT 已登录")
+                    Task { await self.refreshChatGPTQuota(force: true) }
+                }
             } catch is CancellationError {
             } catch {
                 self.hint(error.localizedDescription)
@@ -389,11 +437,63 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     func signOutChatGPT() {
         do {
             try account.logout()
+            chatGPTUsageQuota = nil
+            lastChatGPTQuotaRefreshAt = nil
+            Task { await refreshQuotaDisplay() }
             hint("已退出 ChatGPT")
         } catch {
             hint(error.localizedDescription)
         }
         if selectedBrainID == .chatgptSkydive, sessionActive { selectBrainAgain() }
+    }
+
+    func refreshQuotas(force: Bool = false) {
+        Task { [weak self] in
+            await self?.refreshQuotas(force: force)
+        }
+    }
+
+    private func refreshQuotas(force: Bool) async {
+        await refreshChatGPTQuota(force: force)
+        await refreshGeminiQuota(force: force)
+    }
+
+    private func refreshChatGPTQuota(force: Bool) async {
+        guard account.signedIn else {
+            chatGPTUsageQuota = nil
+            await refreshQuotaDisplay()
+            return
+        }
+        if !force, let last = lastChatGPTQuotaRefreshAt, Date().timeIntervalSince(last) < 60 {
+            return
+        }
+        guard !isRefreshingChatGPTQuota else { return }
+        isRefreshingChatGPTQuota = true
+        defer { isRefreshingChatGPTQuota = false }
+        lastChatGPTQuotaRefreshAt = Date()
+        if let quota = await account.fetchUsageQuota() {
+            chatGPTUsageQuota = quota
+        }
+        await refreshQuotaDisplay()
+    }
+
+    private func refreshGeminiQuota(force: Bool) async {
+        guard let key = secrets.value(forSlot: "gemini"), !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            geminiKeyStatus = .unconfigured
+            lastGeminiProbeAt = nil
+            await refreshQuotaDisplay()
+            return
+        }
+        if force || lastGeminiProbeAt == nil || Date().timeIntervalSince(lastGeminiProbeAt ?? .distantPast) >= 60 {
+            if !geminiProbeInFlight {
+                geminiProbeInFlight = true
+                lastGeminiProbeAt = Date()
+                let status = await GeminiQuotaProbe.probe(apiKey: key)
+                geminiKeyStatus = status
+                geminiProbeInFlight = false
+            }
+        }
+        await refreshQuotaDisplay()
     }
 
     private func refreshAccount() {
@@ -420,18 +520,59 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     // MARK: Real-device link (DeviceHub)
 
     func pairPhone() {
+        autoConnect.markUserManualConnectOrPair()
         guard let hub = makeDeviceHub() else { return }
         hub.pair()
     }
 
     func connectPhone() {
+        autoConnect.markUserManualConnectOrPair()
         guard let hub = makeDeviceHub() else { return }
         Task { try? await hub.connect(deviceID: nil) }
     }
 
     func disconnectPhone() {
+        autoConnect.markUserManualDisconnect()
+        KairosLog.info(.device, source: "Coordinator", "User manually disconnected phone; autoConnect paused")
         guard let hub = deviceHub else { return }
         Task { await hub.disconnect() }
+    }
+
+    private var isPhoneLinkConnectedOrBusy: Bool {
+        switch phoneLink.stage {
+        case .ready, .connecting, .pairing, .pairingRequired, .stopping, .unavailable:
+            return true
+        case .idle, .needsAction:
+            return false
+        }
+    }
+
+    private func autoConnectIfEligible(trigger: AutoConnectTrigger) async {
+        #if targetEnvironment(simulator)
+        return
+        #else
+        guard let hub = makeDeviceHub() else { return }
+        let hasPairing = await hub.hasSavedPairing()
+        let decision = autoConnect.evaluate(
+            trigger: trigger,
+            hasSavedPairing: hasPairing,
+            isConnectedOrBusy: isPhoneLinkConnectedOrBusy
+        )
+        switch decision {
+        case .skip(let reason):
+            KairosLog.debug(.device, source: "Coordinator", "autoConnect skipped", metadata: [
+                "trigger": trigger.rawValue,
+                "reason": reason,
+                "tunnelMode": tunnelMode.rawValue
+            ])
+        case .connect:
+            KairosLog.info(.device, source: "Coordinator", "autoConnect triggered", metadata: [
+                "trigger": trigger.rawValue,
+                "tunnelMode": tunnelMode.rawValue
+            ])
+            try? await hub.connect(deviceID: nil)
+        }
+        #endif
     }
 
     private func makeDeviceHub() -> DeviceHubPhoneConnection? {
@@ -486,6 +627,8 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         switch state {
         case .idle:
             phoneLink = .idle
+            isConnected = false
+            autoConnect.markFailedOrEnded()
         case .startingTunnel:
             let externalRoute = tunnelMode == .externalProxyRules
                 || (tunnelMode == .autoCompatibleProxy && SystemVPNDetector().isOtherVPNActive())
@@ -498,6 +641,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         case .connecting, .checkingReadiness:
             phoneLink = KairosPhoneLinkStatus(stage: .connecting, detail: "正在连接这台 iPhone 的开发者服务…")
         case .pairingRequired:
+            autoConnect.markFailedOrEnded()
             phoneLink = KairosPhoneLinkStatus(stage: .pairingRequired,
                                               detail: "首次使用需要配对：点「配对这台 iPhone」，再到 设置 ▸ 隐私与安全性 ▸ 开发者模式 中选择 Kairos 并输入 6 位配对码")
         case .pairing(let code):
@@ -513,15 +657,30 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             phoneLink = KairosPhoneLinkStatus(stage: .connecting, detail: "正在选择已配对的设备…")
             if let first = devices.first, let hub = deviceHub { Task { try? await hub.connect(deviceID: first.id) } }
         case .ready:
+            let wasAuto = autoConnect.inFlight
+            autoConnect.markConnected()
             phoneLink = KairosPhoneLinkStatus(stage: .ready, detail: "开发者服务已就绪：Kairos 可以截屏并操控这台 iPhone")
             isConnected = true
+            if wasAuto {
+                KairosLog.info(.device, source: "Coordinator", "autoConnect succeeded", metadata: [
+                    "tunnelMode": tunnelMode.rawValue
+                ])
+            }
         case .needsAction(let issue):
+            let wasAuto = autoConnect.inFlight
+            autoConnect.markFailedOrEnded()
             phoneLink = KairosPhoneLinkStatus(
                 stage: .needsAction,
                 detail: Self.message(for: issue),
                 diagnosticDetail: deviceHub?.lastErrorDetail
             )
             isConnected = false
+            if wasAuto {
+                KairosLog.warn(.device, source: "Coordinator", "autoConnect needsAction: \(issue)", metadata: [
+                    "tunnelMode": tunnelMode.rawValue,
+                    "detail": deviceHub?.lastErrorDetail ?? ""
+                ])
+            }
         case .stopping:
             phoneLink = KairosPhoneLinkStatus(stage: .stopping, detail: "正在断开…")
             isConnected = false
@@ -611,6 +770,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             }
             setPhase(.acting(summary: "正在连接 Skydive…"))
             island.start(KairosLiveActivityController.contentState(for: .acting(summary: "正在连接 Skydive…"), brainName: selectedBrain.displayName, heard: ""))
+            skydiveTransport?.resumeAudioSession()
             skydiveTransport?.setMicrophoneEnabled(!isMuted)
             let ok = await connectWebRTCBrainIfNeeded()
             guard ok, sessionActive else { return }
@@ -662,7 +822,10 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     private func pauseSession() {
         sessionActive = false
         listener.stop()
-        skydiveTransport?.setMicrophoneEnabled(false)
+        skydiveTransport?.suspendAudioSession()
+        if !usesExternalWebRTCMic {
+            SkydiveWebRTCTransport.releaseSystemAudioSessionNow()
+        }
         Task { await loop?.stop(); await tts.stop() }
         listener.stopPlayback()
         finishRecording()
@@ -877,7 +1040,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             turnTokens.audioInput += tokens.audioInput
             turnTokens.audioOutput += tokens.audioOutput
             addCost(costCNY * Self.usdPerCNY, tokens: tokens, audioSeconds: 0)
-            if selectedBrainID == .geminiLiveDuplex { Task { await refreshQuota() } }
+            if selectedBrainID == .geminiLiveDuplex { Task { await refreshQuotaDisplay() } }
         case .audio(let pcm, let rate):
             guard voiceEngine == .native, sessionActive, !isMuted else { return }
             listener.play(pcm16: pcm, sampleRate: rate)
@@ -955,14 +1118,84 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         turnTokens = ModalityTokens()
     }
 
-    private func refreshQuota() async {
+    private func refreshQuotaDisplay() async {
         let snapshot = await geminiLedger.snapshot()
+        let hasGeminiKey = secrets.value(forSlot: "gemini").map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+        if !hasGeminiKey {
+            geminiKeyStatus = .unconfigured
+        }
         brains = KairosBrainOption.defaultCatalog.map { option in
-            guard option.id == .geminiLiveDuplex else { return option }
-            return KairosBrainOption(id: option.id, displayName: option.displayName, shortSubtitle: option.shortSubtitle,
-                                     badge: option.badge, isDefaultRecommended: option.isDefaultRecommended,
-                                     quota: KairosBrainQuota(remainingUSD: max(0, snapshot.remainingUSD), totalUSD: snapshot.initialCreditUSD),
-                                     isLocalFree: option.isLocalFree)
+            switch option.id {
+            case .chatgptSkydive:
+                if account.signedIn, let quota = chatGPTUsageQuota {
+                    return KairosBrainOption(
+                        id: option.id,
+                        displayName: option.displayName,
+                        shortSubtitle: option.shortSubtitle,
+                        badge: option.badge,
+                        isDefaultRecommended: option.isDefaultRecommended,
+                        quota: KairosBrainQuota(
+                            label: "周剩余",
+                            formattedSummary: "\(quota.weeklyRemainingPercent)%",
+                            progress: quota.progress,
+                            isLow: quota.isLow
+                        ),
+                        isLocalFree: option.isLocalFree
+                    )
+                }
+                return option
+            case .geminiLiveDuplex:
+                guard hasGeminiKey else {
+                    return KairosBrainOption(
+                        id: option.id,
+                        displayName: option.displayName,
+                        shortSubtitle: option.shortSubtitle,
+                        badge: "实时",
+                        isDefaultRecommended: option.isDefaultRecommended,
+                        quota: KairosBrainQuota(
+                            label: "状态",
+                            formattedSummary: "未配置 Key",
+                            progress: nil,
+                            isLow: false
+                        ),
+                        isLocalFree: option.isLocalFree
+                    )
+                }
+                let spendText: String
+                if snapshot.totalTokens > 0 {
+                    let tokLabel = snapshot.totalTokens >= 1000
+                        ? String(format: "%.1fk tok", Double(snapshot.totalTokens) / 1000.0)
+                        : "\(snapshot.totalTokens) tok"
+                    spendText = String(format: "$%.3f · %@", snapshot.usedUSD, tokLabel)
+                } else if snapshot.usedUSD > 0 {
+                    spendText = String(format: "$%.3f", snapshot.usedUSD)
+                } else {
+                    spendText = geminiKeyStatus.badgeLabel
+                }
+                let referenceBudgetUSD = max(1.0, snapshot.initialCreditUSD)
+                let remainingRatio = max(0, min(1, (referenceBudgetUSD - snapshot.usedUSD) / referenceBudgetUSD))
+                let isLow = remainingRatio < 0.20 || {
+                    if case .rateLimited = geminiKeyStatus { return true }
+                    if case .invalidKey = geminiKeyStatus { return true }
+                    return false
+                }()
+                return KairosBrainOption(
+                    id: option.id,
+                    displayName: option.displayName,
+                    shortSubtitle: option.shortSubtitle,
+                    badge: geminiKeyStatus.badgeLabel,
+                    isDefaultRecommended: option.isDefaultRecommended,
+                    quota: KairosBrainQuota(
+                        label: snapshot.usedUSD > 0 || snapshot.totalTokens > 0 ? "累计消耗" : "状态",
+                        formattedSummary: spendText,
+                        progress: snapshot.usedUSD > 0 ? remainingRatio : nil,
+                        isLow: isLow
+                    ),
+                    isLocalFree: option.isLocalFree
+                )
+            default:
+                return option
+            }
         }
     }
 
