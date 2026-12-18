@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-19
+
+### Fixed
+- Added missing `NSBonjourServices` (`_remotepairing-pairable-host._tcp`, `_remotepairing._tcp`, `_remotepairing-manual-pairing._tcp`) to `App/Info.plist` / `project.yml` so iOS allows DeviceHub Bonjour pairing advertisement and 6-digit pairing code generation.
+- Fixed hardcoded `CFBundleShortVersionString` / `CFBundleVersion` (`1.0` / `1`) in app and extension `Info.plist` files to use `$(MARKETING_VERSION)` / `$(CURRENT_PROJECT_VERSION)`, and added `SKIP_INSTALL: YES` to both extension targets.
+- Added bounded timeouts, `fetchLastDisconnectError()`, `os.Logger` tracing, and live step-by-step progress callbacks in `CellUseTunnelController` and `DeviceHubPhoneConnection` so VPN preference loading/saving/starting and pairing never hang silently.
+- Surfaced exact `NSError` (`domain`, `code`, `localizedDescription`) and real-time stage progress directly in the Drawer's「这台 iPhone」card instead of swallowing errors into a generic retry hint.
+- Ensured cancelling mid-startup calls `tunnel.disconnect()` cleanly.
+
+## [0.1.1] - 2026-12-18
+
+### Fixed
+- Skipped starting the embedded VPN during pairing when an external proxy (e.g. Shadowrocket) is active, reusing its kernel `utun` route to `10.7.0.1`.
+
 ## [Unreleased]
 
 ### Added

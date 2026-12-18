@@ -17,14 +17,20 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
+	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>KairosTunnelBundleID</key>
 	<string>io.haipro.kairos.tunnel</string>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>shadowrocket</string>
+	</array>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_remotepairing-pairable-host._tcp</string>
+		<string>_remotepairing._tcp</string>
+		<string>_remotepairing-manual-pairing._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Kairos 通过本机回环连接这台 iPhone 的开发者服务以执行你交代的操作。</string>

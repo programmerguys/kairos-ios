@@ -21,6 +21,7 @@ import Foundation
 import ImageIO
 import KairosDriver
 import KairosTunnel
+import os
 import UIKit
 import UniformTypeIdentifiers
 
@@ -75,6 +76,11 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         get { setup.onChange }
         set { setup.onChange = newValue }
     }
+    var onStatusDetail: ((String) -> Void)? {
+        get { driver.onStatusDetail }
+        set { driver.onStatusDetail = newValue }
+    }
+    var lastErrorDetail: String? { driver.lastErrorDetail }
 
     /// - Parameters:
     ///   - tunnel: Shared embedded tunnel controller (optional; creates one if omitted).
@@ -178,7 +184,11 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
 // MARK: - DeviceHub connection backend
 
 @MainActor private final class NativeConnectionDriver: PhoneConnectionDriver {
+    private static let logger = Logger(subsystem: "io.haipro.kairos", category: "DeviceHub")
+
     var onEvent: ((PhoneConnectionEvent) -> Void)?
+    var onStatusDetail: ((String) -> Void)?
+    private(set) var lastErrorDetail: String?
     private(set) var session: DeviceSession?
     private(set) var latestFrame: RemoteDisplayFrame?
     private(set) var inputReady = false
@@ -190,6 +200,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
     private let displayName: String
     private let loopbackMode: @MainActor () -> LoopbackTransportMode
     private var startedTunnel = false
+    private var startingEmbeddedTunnel = false
     private var usingExternalProxy = false
     private var discovery: Task<Void, Never>?
     private var events: Task<Void, Never>?
@@ -217,8 +228,30 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         self.loopbackMode = loopbackMode
     }
 
+    private func emitStatus(_ detail: String) {
+        Self.logger.notice("stage: \(detail, privacy: .public)")
+        onStatusDetail?(detail)
+    }
+
     func startTunnel() async throws {
-        loopback.mode = loopbackMode()
+        lastErrorDetail = nil
+        let mode = loopbackMode()
+        loopback.mode = mode
+        switch mode {
+        case .embeddedTunnel:
+            emitStatus("准备启动内置本机回环隧道…")
+        case .externalProxyRoute:
+            emitStatus("正在检查外部代理 10.7.0.1 回环路由…")
+        case .auto:
+            emitStatus("正在自动检测 10.7.0.1 回环路由…")
+        }
+
+        tunnel.onStageChange = { [weak self] stage in
+            self?.emitStatus(stage.localizedSummary)
+        }
+        startingEmbeddedTunnel = (mode == .embeddedTunnel || mode == .auto)
+        defer { startingEmbeddedTunnel = false }
+
         let route = self.route
         let decision: LoopbackDecision
         do {
@@ -229,18 +262,24 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            lastErrorDetail = Self.describeError(error)
+            Self.logger.error("startTunnel threw: \(self.lastErrorDetail ?? "", privacy: .public)")
             throw PhoneSetupIssue.tunnel
         }
         switch decision.outcome {
         case .ready(.externalProxy):
             usingExternalProxy = true
             startedTunnel = false
+            emitStatus("外部代理 10.7.0.1 路由就绪 · 正在发现本机服务…")
         case .ready(.embeddedTunnel):
             usingExternalProxy = false
             startedTunnel = decision.startedEmbeddedTunnel
+            emitStatus("本机回环隧道已就绪 · 正在发现本机服务…")
         case .unavailable(let reason):
             usingExternalProxy = false
             startedTunnel = false
+            lastErrorDetail = decision.lastErrorDetail ?? reason.errorDescription ?? reason.rawValue
+            Self.logger.error("startTunnel unavailable: \(reason.rawValue, privacy: .public) detail=\(self.lastErrorDetail ?? "", privacy: .public)")
             switch reason {
             case .externalRouteUnreachable, .foreignVPNWouldBeDisplaced, .proxyLoopbackMissing:
                 throw PhoneSetupIssue.externalProxyRouteMissing
@@ -259,25 +298,43 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
 
     func savedDevices() async throws -> [PhonePairedDevice] {
         do { return try await client.pairedDevices().map { PhonePairedDevice(id: $0.id.rawValue, name: $0.name) } }
-        catch { throw Self.issue(error) }
+        catch {
+            lastErrorDetail = Self.describeError(error)
+            throw Self.issue(error)
+        }
     }
 
     func pair(onCode: @escaping @MainActor (String) -> Void) async throws -> PhonePairedDevice {
+        emitStatus("隧道已就绪 · 正在启动本机配对广播（首次需允许本地网络）…")
         // Pairing needs a visit to Settings; hold only the system-granted lease for it.
         let lifetime = PairingLifetime()
-        let pairing = Task { @MainActor [client] () throws -> PhonePairedDevice in
+        let pairing = Task { @MainActor [weak self, client] () throws -> PhonePairedDevice in
             do {
                 for try await event in client.pair(PairingRequest()) {
                     try Task.checkCancellation()
                     switch event {
-                    case .waitingForCodeEntry(let code): onCode(code.displayValue)
-                    case .paired(let device): return PhonePairedDevice(id: device.id.rawValue, name: device.name)
-                    default: break
+                    case .advertising:
+                        self?.emitStatus("本机配对服务已广播 · 正在等待生成 6 位配对码…")
+                    case .waitingForCodeEntry(let code):
+                        self?.emitStatus("6 位配对码已生成 · 请前往 设置 ▸ 隐私与安全性 ▸ 开发者模式 选择 Kairos 输入")
+                        onCode(code.displayValue)
+                    case .saving:
+                        self?.emitStatus("配对码已验证 · 正在写入 Keychain 配对凭据…")
+                    case .paired(let device):
+                        self?.emitStatus("配对完成（\(device.name)）· 正在连接开发者服务…")
+                        return PhonePairedDevice(id: device.id.rawValue, name: device.name)
+                    default:
+                        break
                     }
                 }
+                self?.lastErrorDetail = "DeviceHub pairing stream ended without paired device"
                 throw PhoneSetupIssue.pairing
             } catch is CancellationError { throw CancellationError() }
-            catch { throw Self.issue(error) }
+            catch {
+                self?.lastErrorDetail = Self.describeError(error)
+                Self.logger.error("pair error: \(self?.lastErrorDetail ?? "", privacy: .public)")
+                throw Self.issue(error)
+            }
         }
         let lease = UIApplication.shared.beginBackgroundTask(withName: "Kairos pairing") {
             pairing.cancel()
@@ -287,23 +344,35 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         let device = try await withTaskCancellationHandler(operation: { try await pairing.value },
                                                            onCancel: { pairing.cancel() })
         try Task.checkCancellation()
-        guard !lifetime.expired, !pairing.isCancelled else { throw PhoneSetupIssue.pairing }
+        guard !lifetime.expired, !pairing.isCancelled else {
+            lastErrorDetail = "Background pairing lease expired"
+            throw PhoneSetupIssue.pairing
+        }
         return device
     }
 
     func open(deviceID: String) async throws {
         let generation = token
+        emitStatus("正在通过本地网络发现这台 iPhone…")
         let deadline = ContinuousClock.now.advanced(by: .seconds(20))
         while !available.contains(where: { $0.id.rawValue == deviceID && $0.reachability == .reachable }) {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else {
+                lastErrorDetail = usingExternalProxy
+                    ? "Timed out waiting for DeviceHub discovery over external proxy route (10.7.0.1)"
+                    : "Timed out waiting for DeviceHub discovery (check Local Network permission & Wi-Fi)"
                 throw usingExternalProxy ? PhoneSetupIssue.externalProxyRouteMissing : PhoneSetupIssue.unreachable
             }
             try await Task.sleep(for: .milliseconds(150))
         }
+        emitStatus("已发现设备 · 正在建立开发者服务会话…")
         let opened: DeviceSession
         do { opened = try await client.connect(DeviceID(rawValue: deviceID)) }
-        catch { throw Self.issue(error) }
+        catch {
+            lastErrorDetail = Self.describeError(error)
+            Self.logger.error("connect error: \(self.lastErrorDetail ?? "", privacy: .public)")
+            throw Self.issue(error)
+        }
         guard !Task.isCancelled, token == generation else { await opened.disconnect(); throw CancellationError() }
         session = opened
         let emit = onEvent
@@ -316,12 +385,18 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
                         self.inputReady = readiness == .ready
                         emit?(.inputReady(self.inputReady))
                     case .ended(let error):
+                        if let error { self.lastErrorDetail = Self.describeError(error) }
                         emit?(.ended(error.map { Self.issue($0) } ?? .connectionLost)); return
                     default: break
                     }
                 }
                 if !Task.isCancelled { emit?(.ended(.connectionLost)) }
-            } catch { if !Task.isCancelled { emit?(.ended(Self.issue(error))) } }
+            } catch {
+                if !Task.isCancelled {
+                    self?.lastErrorDetail = Self.describeError(error)
+                    emit?(.ended(Self.issue(error)))
+                }
+            }
         }
         frames = Task { [weak self] in
             for await frame in opened.frames {
@@ -342,7 +417,23 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         available = []; inputReady = false; latestFrame = nil; usingExternalProxy = false
         let old = session; session = nil
         if let old { await old.disconnect() }
-        if startedTunnel { loopback.deactivate(); startedTunnel = false }
+        if startedTunnel {
+            loopback.deactivate()
+            startedTunnel = false
+        } else if startingEmbeddedTunnel {
+            tunnel.disconnect()
+        }
+    }
+
+    static func describeError(_ error: Error) -> String {
+        if let tunnelError = error as? TunnelError {
+            return tunnelError.errorDescription ?? String(describing: tunnelError)
+        }
+        if let hubError = error as? DeviceHubError {
+            return "DeviceHubError.\(hubError): \(hubError.localizedDescription)"
+        }
+        let ns = error as NSError
+        return "\(ns.domain) (\(ns.code)): \(ns.localizedDescription)"
     }
 
     static func issue(_ error: Error) -> PhoneSetupIssue {

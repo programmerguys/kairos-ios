@@ -101,6 +101,8 @@ private struct FakeDetector: ForeignVPNDetecting {
         let m = manager(.embeddedTunnel, probe: FakeProbe([]), tunnel: failing)
         let failed = try await m.activate(for: .domesticDirect)
         #expect(failed.outcome == .unavailable(.embeddedTunnelFailed))
+        #expect(failed.lastErrorDetail == TunnelError.connectionTimedOut.errorDescription)
+        #expect(m.lastEmbeddedTunnelError == TunnelError.connectionTimedOut.errorDescription)
         m.deactivate()
         #expect(failing.stops == 0) // never started, so never ours to stop
     }

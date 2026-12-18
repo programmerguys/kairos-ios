@@ -90,6 +90,18 @@ public struct LoopbackDecision: Equatable, Sendable {
     public let serviceReachable: Bool
     /// True only when this decision started our tunnel (and so may stop it).
     public let startedEmbeddedTunnel: Bool
+    /// Exact underlying error detail (stage, NSError domain & code, description) when unavailable.
+    public let lastErrorDetail: String?
+
+    public init(outcome: Outcome,
+                serviceReachable: Bool,
+                startedEmbeddedTunnel: Bool,
+                lastErrorDetail: String? = nil) {
+        self.outcome = outcome
+        self.serviceReachable = serviceReachable
+        self.startedEmbeddedTunnel = startedEmbeddedTunnel
+        self.lastErrorDetail = lastErrorDetail
+    }
 
     public var route: LoopbackRoute? {
         if case let .ready(route) = outcome { return route }
@@ -125,6 +137,7 @@ public final class KairosLoopbackManager {
     /// Longer probe after starting our own tunnel (route installation is async).
     public let postStartProbeTimeout: Duration
     public private(set) var lastDecision: LoopbackDecision?
+    public private(set) var lastEmbeddedTunnelError: String?
 
     private let probe: any LoopbackProbing
     private let vpnDetector: any ForeignVPNDetecting
@@ -249,10 +262,13 @@ public final class KairosLoopbackManager {
     }
 
     private func startEmbedded() async -> LoopbackDecision {
+        lastEmbeddedTunnelError = nil
         do {
             try await tunnel.startLoopback()
         } catch {
-            return unavailable(.embeddedTunnelFailed)
+            let detail = Self.formatError(error)
+            lastEmbeddedTunnelError = detail
+            return unavailable(.embeddedTunnelFailed, detail: detail)
         }
         ownsEmbeddedTunnel = true
         let reachable = await probe.isReachable(endpoint, timeout: postStartProbeTimeout)
@@ -260,8 +276,17 @@ public final class KairosLoopbackManager {
                                 startedEmbeddedTunnel: true)
     }
 
-    private func unavailable(_ reason: LoopbackUnavailableReason) -> LoopbackDecision {
-        LoopbackDecision(outcome: .unavailable(reason), serviceReachable: false, startedEmbeddedTunnel: false)
+    private func unavailable(_ reason: LoopbackUnavailableReason, detail: String? = nil) -> LoopbackDecision {
+        LoopbackDecision(outcome: .unavailable(reason), serviceReachable: false,
+                         startedEmbeddedTunnel: false, lastErrorDetail: detail)
+    }
+
+    private static func formatError(_ error: Error) -> String {
+        if let tunnelError = error as? TunnelError, let desc = tunnelError.errorDescription {
+            return desc
+        }
+        let ns = error as NSError
+        return "\(ns.domain) (\(ns.code)): \(ns.localizedDescription)"
     }
 }
 

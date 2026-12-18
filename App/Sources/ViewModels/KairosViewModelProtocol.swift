@@ -294,11 +294,14 @@ public struct KairosPhoneLinkStatus: Equatable, Sendable {
     public let detail: String
     /// The 6-digit code to type in Settings ▸ Privacy & Security ▸ Developer Mode.
     public let pairingCode: String?
+    /// Exact stage trace or NSError domain/code detail surfaced directly to the user.
+    public let diagnosticDetail: String?
 
-    public init(stage: Stage, detail: String, pairingCode: String? = nil) {
+    public init(stage: Stage, detail: String, pairingCode: String? = nil, diagnosticDetail: String? = nil) {
         self.stage = stage
         self.detail = detail
         self.pairingCode = pairingCode
+        self.diagnosticDetail = diagnosticDetail
     }
 
     public var isReady: Bool { stage == .ready }

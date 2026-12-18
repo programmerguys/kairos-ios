@@ -388,14 +388,34 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
                 }
             )
             hub.onStateChange = { [weak self] state in self?.apply(phoneState: state) }
+            hub.onStatusDetail = { [weak self] step in self?.apply(phoneStepDetail: step) }
             deviceHub = hub
             if phoneDriver == nil { phoneDriver = hub }
             return hub
         } catch {
-            phoneLink = KairosPhoneLinkStatus(stage: .needsAction, detail: "设备服务初始化失败：\(error.localizedDescription)")
+            let ns = error as NSError
+            phoneLink = KairosPhoneLinkStatus(
+                stage: .needsAction,
+                detail: "设备服务初始化失败：\(error.localizedDescription)",
+                diagnosticDetail: "\(ns.domain) (\(ns.code)): \(ns.localizedDescription)"
+            )
             return nil
         }
         #endif
+    }
+
+    private func apply(phoneStepDetail step: String) {
+        switch phoneLink.stage {
+        case .connecting, .pairing:
+            phoneLink = KairosPhoneLinkStatus(
+                stage: phoneLink.stage,
+                detail: step,
+                pairingCode: phoneLink.pairingCode,
+                diagnosticDetail: nil
+            )
+        default:
+            break
+        }
     }
 
     private func apply(phoneState state: PhoneConnectionState) {
@@ -409,7 +429,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
                 stage: .connecting,
                 detail: externalRoute
                     ? "正在通过外部代理检查 10.7.0.1 回环路由（不启动内置 VPN）…"
-                    : "正在启动本机回环隧道（首次需允许添加 VPN 配置）"
+                    : "1/5 正在启动本机回环隧道（首次需允许添加 VPN 配置）…"
             )
         case .connecting, .checkingReadiness:
             phoneLink = KairosPhoneLinkStatus(stage: .connecting, detail: "正在连接这台 iPhone 的开发者服务…")
@@ -417,9 +437,13 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             phoneLink = KairosPhoneLinkStatus(stage: .pairingRequired,
                                               detail: "首次使用需要配对：点「配对这台 iPhone」，再到 设置 ▸ 隐私与安全性 ▸ 开发者模式 中选择 Kairos 并输入 6 位配对码")
         case .pairing(let code):
-            phoneLink = KairosPhoneLinkStatus(stage: .pairing,
-                                              detail: "打开 设置 ▸ 隐私与安全性 ▸ 开发者模式，选择 Kairos，输入下面的配对码后尽快返回",
-                                              pairingCode: code.map(Self.groupedCode))
+            phoneLink = KairosPhoneLinkStatus(
+                stage: .pairing,
+                detail: code == nil
+                    ? "隧道已就绪 · 正在启动本机配对广播，等待生成 6 位配对码…"
+                    : "打开 设置 ▸ 隐私与安全性 ▸ 开发者模式，选择 Kairos，输入下面的配对码后尽快返回",
+                pairingCode: code.map(Self.groupedCode)
+            )
         case .chooseDevice(let devices):
             // Kairos drives the phone it runs on; with several saved pairings take the first.
             phoneLink = KairosPhoneLinkStatus(stage: .connecting, detail: "正在选择已配对的设备…")
@@ -428,7 +452,11 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             phoneLink = KairosPhoneLinkStatus(stage: .ready, detail: "开发者服务已就绪：Kairos 可以截屏并操控这台 iPhone")
             isConnected = true
         case .needsAction(let issue):
-            phoneLink = KairosPhoneLinkStatus(stage: .needsAction, detail: Self.message(for: issue))
+            phoneLink = KairosPhoneLinkStatus(
+                stage: .needsAction,
+                detail: Self.message(for: issue),
+                diagnosticDetail: deviceHub?.lastErrorDetail
+            )
             isConnected = false
         case .stopping:
             phoneLink = KairosPhoneLinkStatus(stage: .stopping, detail: "正在断开…")

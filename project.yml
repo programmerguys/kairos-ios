@@ -10,8 +10,8 @@ settings:
   base:
     DEVELOPMENT_TEAM: 79G6523CV6          # CyberPoet LLC (public team id, not a secret)
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "0.1.1"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "0.1.2"
+    CURRENT_PROJECT_VERSION: "3"
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -149,12 +149,18 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: Kairos
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         NSSupportsLiveActivities: true
         NSLocalNetworkUsageDescription: Kairos 通过本机回环连接这台 iPhone 的开发者服务以执行你交代的操作。
+        NSBonjourServices:
+          - _remotepairing-pairable-host._tcp
+          - _remotepairing._tcp
+          - _remotepairing-manual-pairing._tcp
         NSMicrophoneUsageDescription: Kairos 需要听到你说的话，才能替你操作手机。
         NSSpeechRecognitionUsageDescription: Kairos 在本机把你说的话转成文字，交给你选择的大脑理解。
         NSPhotoLibraryAddUsageDescription: 开启自动录屏后，Kairos 把操作过程的录屏存入你的相册。
@@ -184,6 +190,8 @@ targets:
       path: TunnelExtension/Info.plist
       properties:
         CFBundleDisplayName: Kairos Tunnel
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KairosPacketTunnelProvider
@@ -191,6 +199,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.haipro.kairos.tunnel
         APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
 
   KairosActivityExtension:
     type: app-extension
@@ -205,12 +214,15 @@ targets:
       path: ActivityExtension/Info.plist
       properties:
         CFBundleDisplayName: Kairos Activity
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.haipro.kairos.activity
         APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
 
 schemes:
   KairosApp:

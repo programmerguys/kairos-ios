@@ -52,6 +52,28 @@ public struct TunnelConfiguration: Equatable, Sendable {
     }
 }
 
+public enum TunnelProgressStage: String, Equatable, Sendable {
+    case loadingPreferences
+    case waitingDisconnect
+    case savingPreferences
+    case reloadingPreferences
+    case startingTunnel
+    case waitingForConnected
+    case connected
+
+    public var localizedSummary: String {
+        switch self {
+        case .loadingPreferences: "1/5 读取系统 VPN 配置…"
+        case .waitingDisconnect: "1/5 等待旧 VPN 连接完全断开…"
+        case .savingPreferences: "2/5 请求系统 VPN 授权（请在弹窗点「允许」并验证面容/密码）…"
+        case .reloadingPreferences: "3/5 同步已授权的 VPN 配置…"
+        case .startingTunnel: "4/5 正在拉起本机回环隧道…"
+        case .waitingForConnected: "5/5 等待本机回环隧道就绪…"
+        case .connected: "本机回环隧道已就绪"
+        }
+    }
+}
+
 public enum TunnelError: Error, Equatable, Sendable, LocalizedError {
     case invalidAddresses
     case invalidConfiguration
@@ -60,6 +82,8 @@ public enum TunnelError: Error, Equatable, Sendable, LocalizedError {
     case connectionTimedOut
     case connectionStopped
     case packetWriteFailed
+    case stageTimedOut(stage: String)
+    case systemError(stage: String, domain: String, code: Int, description: String)
 
     public var errorDescription: String? {
         switch self {
@@ -70,6 +94,10 @@ public enum TunnelError: Error, Equatable, Sendable, LocalizedError {
         case .connectionTimedOut: "The cell-use tunnel did not connect in time."
         case .connectionStopped: "The cell-use tunnel stopped before it connected."
         case .packetWriteFailed: "The system could not receive a tunnel packet."
+        case let .stageTimedOut(stage):
+            "Tunnel stage '\(stage)' timed out without a response from iOS NetworkExtension."
+        case let .systemError(stage, domain, code, description):
+            "[\(stage)] \(domain) (\(code)): \(description)"
         }
     }
 }

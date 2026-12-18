@@ -227,9 +227,31 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
             isExpanded: $expandPhone
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                Text(link.detail)
-                    .font(KairosTypography.cardSubtitle)
-                    .foregroundStyle(KairosTheme.textSecondary)
+                HStack(alignment: .top, spacing: 8) {
+                    if link.stage == .connecting || (link.stage == .pairing && link.pairingCode == nil) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .padding(.top, 2)
+                    }
+                    Text(link.detail)
+                        .font(KairosTypography.cardSubtitle)
+                        .foregroundStyle(link.stage == .needsAction ? KairosTheme.statusError : KairosTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let diag = link.diagnosticDetail, !diag.isEmpty {
+                    Text(diag)
+                        .font(KairosTypography.metricMono)
+                        .foregroundStyle(link.stage == .needsAction ? KairosTheme.statusError : KairosTheme.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(
+                            KairosTheme.subtleFill,
+                            in: RoundedRectangle(cornerRadius: KairosTheme.metricCornerRadius, style: .continuous)
+                        )
+                }
 
                 if let code = link.pairingCode {
                     VStack(alignment: .leading, spacing: 4) {
