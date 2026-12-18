@@ -10,8 +10,8 @@ settings:
   base:
     DEVELOPMENT_TEAM: 79G6523CV6          # CyberPoet LLC (public team id, not a secret)
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "0.1.2"
-    CURRENT_PROJECT_VERSION: "3"
+    MARKETING_VERSION: "0.1.3"
+    CURRENT_PROJECT_VERSION: "4"
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     TARGETED_DEVICE_FAMILY: "1,2"

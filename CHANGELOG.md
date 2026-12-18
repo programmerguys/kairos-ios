@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-19
+
+### Fixed
+- Bumped `idevice`'s `CORE_SERVICE_VERSION` from `443.18` to `651.32` in `Scripts/devicehub/build-pairing.sh` to match iOS 27.3 `CoreDevice-651.32` (`enforcingCoreDeviceVersionChecks: true`), fixing `screenshot_capture_failed` (`DeviceHubError.decoderFailed`, error 18) on iPhone Duo (iOS 27.3).
+- Enabled `idevice`'s `dvt` feature and added an automatic seamless fallback in `run_png_input_probe` from CoreDevice `com.apple.coredevice.screencaptureservice` to DVT `com.apple.instruments.server.services.screenshot` (`com.apple.instruments.dtservicehub`) with transient retry tolerance (up to 5 consecutive errors) so unfolded iPhone Duo or CoreDevice capture hiccups never kill the session.
+- Enriched `DeviceHubPhoneConnection.describeError` with `MediaFailureProbe` event details when `DeviceHubError.decoderFailed` occurs.
+
 ## [0.1.2] - 2026-12-19
 
 ### Fixed

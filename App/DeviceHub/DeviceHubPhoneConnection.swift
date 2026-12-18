@@ -385,7 +385,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
                         self.inputReady = readiness == .ready
                         emit?(.inputReady(self.inputReady))
                     case .ended(let error):
-                        if let error { self.lastErrorDetail = Self.describeError(error) }
+                        if let error { self.lastErrorDetail = Self.describeError(error, sessionID: opened.id.rawValue) }
                         emit?(.ended(error.map { Self.issue($0) } ?? .connectionLost)); return
                     default: break
                     }
@@ -393,7 +393,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
                 if !Task.isCancelled { emit?(.ended(.connectionLost)) }
             } catch {
                 if !Task.isCancelled {
-                    self?.lastErrorDetail = Self.describeError(error)
+                    self?.lastErrorDetail = Self.describeError(error, sessionID: opened.id.rawValue)
                     emit?(.ended(Self.issue(error)))
                 }
             }
@@ -425,12 +425,28 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         }
     }
 
-    static func describeError(_ error: Error) -> String {
+    static func describeError(_ error: Error, sessionID: UUID? = nil) -> String {
         if let tunnelError = error as? TunnelError {
             return tunnelError.errorDescription ?? String(describing: tunnelError)
         }
         if let hubError = error as? DeviceHubError {
-            return "DeviceHubError.\(hubError): \(hubError.localizedDescription)"
+            var base = "DeviceHubError.\(hubError): \(hubError.localizedDescription)"
+            if hubError == .decoderFailed, let sessionID {
+                let events = MediaFailureProbe.shared.snapshot(generation: SessionGeneration(rawValue: sessionID))
+                if let last = events.last {
+                    let parts = [
+                        last.source.rawValue,
+                        last.detail,
+                        last.status.map { "status=\($0)" },
+                        last.nativeCode.map { "code=\($0)" },
+                        last.nativeStage.map { "stage=\($0)" }
+                    ].compactMap { $0 }
+                    if !parts.isEmpty {
+                        base += " [\(parts.joined(separator: ", "))]"
+                    }
+                }
+            }
+            return base
         }
         let ns = error as NSError
         return "\(ns.domain) (\(ns.code)): \(ns.localizedDescription)"

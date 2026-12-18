@@ -21,6 +21,13 @@ def patch(path, changes):
         assert s.count(before)==1, before
         s = s.replace(before,after)
     p.write_text(s)
+patch('Vendor/idevice/idevice/src/services/core_device/mod.rs', [
+('const CORE_SERVICE_VERSION: &str = "443.18";', 'const CORE_SERVICE_VERSION: &str = "651.32";'),
+])
+patch('Rust/DeviceHubFFI/Cargo.toml', [
+('features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "mobile_image_mounter"]',
+ 'features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "mobile_image_mounter", "dvt"]'),
+])
 patch('Vendor/idevice/idevice/src/remote_pairing/responder.rs', [
 ('    inner: R,\n    host_info: PairableHostInfo,','    inner: R,\n    pending_code: Option<Zeroizing<String>>,\n    host_info: PairableHostInfo,'),
 ('            sequence_number: 0,','            pending_code: None,\n            sequence_number: 0,'),
@@ -52,15 +59,118 @@ async fn read_probe_frame(
 ) -> Result<crate::png::PngDimensions, PublicFailure> {
     let screenshot = stage(
         SCREENSHOT_TIMEOUT,'''),
-("    let result = 'probe: loop {", """    let mut screen = open_screenshot_service(readiness, adapter, handshake).await?;
+('    emitter.screenshot(screenshot, dimensions)?;\n    Ok(dimensions)\n}', '''    emitter.screenshot(screenshot, dimensions)?;
+    Ok(dimensions)
+}
+
+async fn read_dvt_probe_frame(
+    provider: &mut impl RsdProvider,
+    handshake: &mut RsdHandshake,
+    emitter: &EventEmitter,
+) -> Result<crate::png::PngDimensions, PublicFailure> {
+    let mut dvt = stage(
+        SCREENSHOT_TIMEOUT,
+        screenshot_service_connection_failed(),
+        idevice::dvt::remote_server::RemoteServerClient::connect_rsd(provider, handshake),
+    )
+    .await?;
+    let _ = stage(
+        SCREENSHOT_TIMEOUT,
+        screenshot_service_connection_failed(),
+        dvt.read_message(0),
+    )
+    .await?;
+    let mut client = stage(
+        SCREENSHOT_TIMEOUT,
+        screenshot_service_connection_failed(),
+        idevice::dvt::screenshot::ScreenshotClient::new(&mut dvt),
+    )
+    .await?;
+    let screenshot = stage(
+        SCREENSHOT_TIMEOUT,
+        PublicFailure::new(
+            "screenshot_capture_failed",
+            "screenshot",
+            true,
+            "The target did not return a DVT screenshot.",
+        ),
+        client.take_screenshot(),
+    )
+    .await?;
+    let dimensions = validate_png(&screenshot).map_err(|_| {
+        PublicFailure::new(
+            "invalid_screenshot_png",
+            "screenshot",
+            false,
+            "The target returned an invalid DVT PNG screenshot.",
+        )
+    })?;
+    emitter.screenshot(screenshot, dimensions)?;
+    Ok(dimensions)
+}'''),
+("    let result = 'probe: loop {", """    // Prefer CoreDevice screencaptureservice, but seamlessly fall back to DVT
+    // screenshot service (com.apple.instruments.dtservicehub) if CoreDevice
+    // rejects or fails capture (e.g. iOS 27.3 / iPhone Duo unfolded state).
+    let mut screen = open_screenshot_service(readiness, adapter, handshake).await.ok();
+    let mut consecutive_capture_failures: u32 = 0;
     let result = 'probe: loop {"""),
-('            let dimensions = capture_screenshot(readiness, adapter, handshake, emitter).await?;', '''            // Reuse the service between frames. Reconnect if iOS closes it.
-            let dimensions = match read_probe_frame(&mut screen, emitter).await {
-                Ok(frame) => frame,
-                Err(_) => {
-                    screen = open_screenshot_service(readiness, adapter, handshake).await?;
-                    read_probe_frame(&mut screen, emitter).await?
-                }
+('            let dimensions = capture_screenshot(readiness, adapter, handshake, emitter).await?;', '''            let maybe_dimensions: Option<crate::png::PngDimensions> = match screen.as_mut() {
+                Some(client) => match read_probe_frame(client, emitter).await {
+                    Ok(frame) => {
+                        consecutive_capture_failures = 0;
+                        Some(frame)
+                    }
+                    Err(_) => {
+                        // Reconnect CoreDevice once, then fall back to DVT screenshot channel.
+                        screen = open_screenshot_service(readiness, adapter, handshake).await.ok();
+                        let core_retry = match screen.as_mut() {
+                            Some(client) => read_probe_frame(client, emitter).await,
+                            None => Err(screenshot_service_connection_failed()),
+                        };
+                        match core_retry {
+                            Ok(frame) => {
+                                consecutive_capture_failures = 0;
+                                Some(frame)
+                            }
+                            Err(_) => {
+                                screen = None;
+                                match read_dvt_probe_frame(adapter, handshake, emitter).await {
+                                    Ok(frame) => {
+                                        consecutive_capture_failures = 0;
+                                        Some(frame)
+                                    }
+                                    Err(err) => {
+                                        consecutive_capture_failures = consecutive_capture_failures.saturating_add(1);
+                                        if consecutive_capture_failures >= 5 {
+                                            Err(err)?
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(250)).await;
+                                        screen = open_screenshot_service(readiness, adapter, handshake).await.ok();
+                                        None
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                None => match read_dvt_probe_frame(adapter, handshake, emitter).await {
+                    Ok(frame) => {
+                        consecutive_capture_failures = 0;
+                        Some(frame)
+                    }
+                    Err(err) => {
+                        consecutive_capture_failures = consecutive_capture_failures.saturating_add(1);
+                        if consecutive_capture_failures >= 5 {
+                            Err(err)?
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        screen = open_screenshot_service(readiness, adapter, handshake).await.ok();
+                        None
+                    }
+                },
+            };
+            let Some(dimensions) = maybe_dimensions else {
+                return Ok::<(), PublicFailure>(());
             };'''),
 ('    emitter.listener_ready(port)?;', '''    emitter.listener_ready(port)?;
     let code = PairableHost::<RpPairingSocket<TcpStream>>::new_code();
