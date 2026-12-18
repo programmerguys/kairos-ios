@@ -204,6 +204,7 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
     private var renderer: SkydiveRenderer?
     private var viewport = (width: 720, height: 1560)
     private var sending = false
+    private var isRTCAudioActive = false
     private var audioRecovery = AudioSessionRecoveryPolicy()
     private var audioObservers: [NSObjectProtocol] = []
 
@@ -233,7 +234,9 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
 
     /// `token` is ignored: `ChatGPTAccount.answer` carries (and refreshes) the OAuth session.
     func connect(token: String, viewportWidth: Int, viewportHeight: Int) async throws {
-        await disconnect()
+        if peer != nil || channel != nil || sending || isRTCAudioActive {
+            teardownSynchronously()
+        }
         viewport = SkydiveRenderer.scaledToWidth(
             sourceWidth: max(2, viewportWidth),
             sourceHeight: max(2, viewportHeight),
@@ -430,16 +433,16 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
         source = nil; capturer = nil; renderer = nil
         connectedAt = nil
         onAudioLevel?(0)
-        Self.releaseSystemAudioSessionNow()
+        deactivateRTCAudioSession()
     }
 
-    /// Temporarily releases `RTCAudioSession` + `AVAudioSession` (e.g. when the user pauses a session)
-    /// so other apps/keyboards can capture the microphone immediately.
+    /// Temporarily releases `RTCAudioSession` (e.g. when the user pauses a session)
+    /// cleanly through WebRTC's own lock without bypassing it via raw `AVAudioSession`.
     func suspendAudioSession() {
         audioRecovery.suspend()
         microphone?.isEnabled = false
         onAudioLevel?(0)
-        Self.releaseSystemAudioSessionNow()
+        deactivateRTCAudioSession()
     }
 
     /// Re-activates `RTCAudioSession` when resuming a paused WebRTC session.
@@ -459,11 +462,26 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
         }
     }
 
-    static func releaseSystemAudioSessionNow() {
+    private func deactivateRTCAudioSession() {
+        guard isRTCAudioActive else { return }
         let rtcAudio = RTCAudioSession.sharedInstance()
         rtcAudio.lockForConfiguration()
         rtcAudio.isAudioEnabled = false
         try? rtcAudio.setActive(false)
+        rtcAudio.unlockForConfiguration()
+        isRTCAudioActive = false
+    }
+
+    /// Called ONLY on app termination (`applicationWillTerminate`) or full session stop
+    /// after `teardownSynchronously()` has deactivated `RTCAudioSession`, so other apps
+    /// (e.g. WeChat IME voice input) regain the microphone immediately.
+    static func releaseSystemAudioSessionOnExit() {
+        let rtcAudio = RTCAudioSession.sharedInstance()
+        rtcAudio.lockForConfiguration()
+        rtcAudio.isAudioEnabled = false
+        if rtcAudio.isActive {
+            try? rtcAudio.setActive(false)
+        }
         rtcAudio.unlockForConfiguration()
         #if os(iOS)
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
@@ -619,10 +637,7 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
     private func recoverAudioSession(reason: String) {
         guard sending else { return }
         KairosLog.info(.audio, source: "SkydiveWebRTC", "Recovering RTCAudioSession", metadata: ["reason": reason])
-        let rtcAudio = RTCAudioSession.sharedInstance()
-        rtcAudio.lockForConfiguration()
-        rtcAudio.isAudioEnabled = false
-        rtcAudio.unlockForConfiguration()
+        deactivateRTCAudioSession()
         configureRTCAudioSession(activate: true, enableAudio: true)
         microphone?.isEnabled = microphoneRequestedEnabled
     }
@@ -633,17 +648,24 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
         rtcAudio.lockForConfiguration()
         defer { rtcAudio.unlockForConfiguration() }
         do {
-            let rtcConfig = RTCAudioSessionConfiguration.webRTC()
-            rtcConfig.category = AVAudioSession.Category.playAndRecord.rawValue
-            rtcConfig.mode = AVAudioSession.Mode.voiceChat.rawValue
-            #if os(iOS)
-            rtcConfig.categoryOptions = [.allowBluetoothHFP, .defaultToSpeaker, .mixWithOthers]
-            #endif
-            RTCAudioSessionConfiguration.setWebRTC(rtcConfig)
-            try rtcAudio.setConfiguration(rtcConfig, active: activate)
+            if activate && !isRTCAudioActive {
+                let rtcConfig = RTCAudioSessionConfiguration.webRTC()
+                rtcConfig.category = AVAudioSession.Category.playAndRecord.rawValue
+                rtcConfig.mode = AVAudioSession.Mode.voiceChat.rawValue
+                #if os(iOS)
+                rtcConfig.categoryOptions = [.allowBluetoothHFP, .defaultToSpeaker, .mixWithOthers]
+                #endif
+                RTCAudioSessionConfiguration.setWebRTC(rtcConfig)
+                try rtcAudio.setConfiguration(rtcConfig, active: true)
+                isRTCAudioActive = true
+            } else if !activate && isRTCAudioActive {
+                rtcAudio.isAudioEnabled = false
+                try rtcAudio.setActive(false)
+                isRTCAudioActive = false
+            }
             rtcAudio.isAudioEnabled = enableAudio
             KairosLog.info(.audio, source: "SkydiveWebRTC", "RTCAudioSession configured", metadata: [
-                "active": "\(activate)",
+                "active": "\(isRTCAudioActive)",
                 "audioEnabled": "\(enableAudio)",
                 "route": currentAudioRouteSummary()
             ])

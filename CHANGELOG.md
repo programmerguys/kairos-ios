@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.9] - 2026-12-19
+
+### Fixed
+- **Fixed persistent silent microphone (`micLevel = 0.00`) in v0.1.7–v0.1.8 by restoring balanced `RTCAudioSession` lifecycle & fully lazy `DisplayServiceClient`**:
+  - Root cause #1 (`SkydiveWebRTCTransport.swift`): Starting in v0.1.7, `connect()` unconditionally called `disconnect()` -> `releaseSystemAudioSessionNow()` on cold start, invoking raw `AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])` before `RTCAudioSession` was ever activated, and then called `configureRTCAudioSession(activate: true, ...)` twice (imbalanced `activationCount = 2`). `connect()` now skips teardown on cold start, tracks `isRTCAudioActive` so `setConfiguration(..., active: true)` is strictly balanced 1:1, never bypasses `RTCAudioSession` with raw `AVAudioSession.setActive(false)` during connect/pause/disconnect, and reserves `releaseSystemAudioSessionOnExit()` strictly for `applicationWillTerminate` and full `stopSession()`.
+  - Root cause #2 (`Scripts/devicehub/build-pairing.sh`): Even without calling `start_media_stream`, eagerly opening `DisplayServiceClient::connect_rsd` at `autoConnect` startup woke iOS's `displayservice` XPC daemon before WebRTC initialized. `HidAuthSession` is now 100% lazy — zero `DisplayServiceClient` connection at startup/idle (matching v0.1.6's verified working state), connecting on-demand only when an actual HID command arrives and dropping `client = None` after the 1.2s HID burst finishes.
+
 ## [0.1.8] - 2026-12-19
 
 ### Fixed

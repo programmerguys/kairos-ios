@@ -178,7 +178,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         sessionActive = false
         listener.stop()
         skydiveTransport?.teardownSynchronously()
-        SkydiveWebRTCTransport.releaseSystemAudioSessionNow()
+        SkydiveWebRTCTransport.releaseSystemAudioSessionOnExit()
         loopback.deactivate()
         island.endAllImmediatelyForTermination(maxWaitSeconds: 0.8)
     }
@@ -256,8 +256,10 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         if !phoneLink.isReady && phoneLink.stage != .connecting {
             loopback.deactivate()
         }
-        SkydiveWebRTCTransport.releaseSystemAudioSessionNow()
-        try? audioSessionDeactivate()
+        if wasActive {
+            SkydiveWebRTCTransport.releaseSystemAudioSessionOnExit()
+            try? audioSessionDeactivate()
+        }
         finishRecording()
         island.end(KairosLiveActivityController.contentState(for: .idle, brainName: selectedBrain.displayName, heard: ""))
         sessionPhase = .idle
@@ -803,7 +805,9 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             island.start(KairosLiveActivityController.contentState(for: .acting(summary: "正在连接 Skydive…"), brainName: selectedBrain.displayName, heard: ""))
             connectingWebRTC = true
             defer { connectingWebRTC = false }
-            skydiveTransport?.resumeAudioSession()
+            if skydiveTransport?.isChannelOpen == true {
+                skydiveTransport?.resumeAudioSession()
+            }
             skydiveTransport?.setMicrophoneEnabled(!isMuted)
             let ok = await connectWebRTCBrainIfNeeded()
             guard ok, sessionActive else { return }
@@ -857,7 +861,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         listener.stop()
         skydiveTransport?.suspendAudioSession()
         if !usesExternalWebRTCMic {
-            SkydiveWebRTCTransport.releaseSystemAudioSessionNow()
+            try? audioSessionDeactivate()
         }
         Task { await loop?.stop(); await tts.stop() }
         listener.stopPlayback()

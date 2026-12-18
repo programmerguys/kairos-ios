@@ -159,19 +159,15 @@ impl HidAuthSession {
         if !handshake.services.contains_key(DISPLAY_SERVICE) {
             return None;
         }
-        let display = stage(
-            HID_AUTH_START_TIMEOUT,
-            display_service_connection_failed(),
-            DisplayServiceClient::connect_rsd(adapter, handshake),
-        )
-        .await
-        .ok()?;
+        // Do NOT connect DisplayServiceClient::connect_rsd at startup/idle: on iOS 26/27 even
+        // opening the displayservice RSD XPC channel wakes ScreenCapture/AVConference and can
+        // silence WebRTC VoiceProcessingIO microphone capture. Connect lazily on first HID event.
         let audio_udp = adapter.bind_udp(0).await.ok()?;
         let video_udp = adapter.bind_udp(0).await.ok()?;
         let receiver_ip = adapter.host_ip().to_string();
         let sender_ip = adapter.peer_ip().to_string();
         Some(Self {
-            client: Some(display),
+            client: None,
             audio_udp,
             video_udp,
             receiver_ip,
@@ -314,18 +310,15 @@ impl HidAuthSession {
 
     async fn stop_if_active(&mut self) {
         self.idle_deadline = None;
-        if !self.active {
-            return;
-        }
-        if let Some(display) = self.client.as_mut() {
-            if tokio::time::timeout(Duration::from_secs(2), display.stop_media_stream())
-                .await
-                .is_err()
-            {
-                self.client = None;
+        if self.active {
+            if let Some(display) = self.client.as_mut() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), display.stop_media_stream()).await;
             }
+            self.active = false;
         }
-        self.active = false;
+        // Drop the RSD DisplayServiceClient completely when idle so iOS's displayservice XPC
+        // session does not linger and interfere with WebRTC microphone capture.
+        self.client = None;
     }
 }
 
@@ -439,10 +432,19 @@ async fn read_dvt_probe_frame(
     let mut active_display_id = query_active_display_unique_id(adapter, handshake).await;
     let mut frame_counter: u32 = 0;
     let mut consecutive_capture_failures: u32 = 0;
+    let mut pending_hid_command: Option<ControlCommand> = None;
     let result = 'probe: loop {
-        if let Some(ref mut auth) = hid_auth {
-            if auth.client.is_none() {
-                auth.reconnect_client(adapter, handshake).await;
+        if let Some(command) = pending_hid_command.take() {
+            if let Some(ref mut auth) = hid_auth {
+                if auth.client.is_none() {
+                    auth.reconnect_client(adapter, handshake).await;
+                }
+                auth.ensure_active(active_display_id.as_deref()).await;
+            }
+            if let Err(failure) = handle_control_command(command, None, 0,
+                &mut universal_hid, keyboard_service_id, &mut indigo_hid,
+                &mut orientation, &mut cleanup).await {
+                break 'probe Err(failure);
             }
         }
         if frame_counter > 0 && frame_counter % 25 == 0 {
@@ -458,6 +460,10 @@ async fn read_dvt_probe_frame(
 ("                    if let Err(failure) = handle_control_command(command, None, 0,",
  """                    if !matches!(command, ControlCommand::ReleaseAllInput) {
                         if let Some(ref mut auth) = hid_auth {
+                            if auth.client.is_none() {
+                                pending_hid_command = Some(command);
+                                break;
+                            }
                             auth.ensure_active(active_display_hint.as_deref()).await;
                         }
                     }
