@@ -78,8 +78,14 @@ public struct SkydiveCommandDecoder: Sendable {
                 ?? ((command["ms"] as? Double ?? 250) / 1000.0)
             return .wait(seconds: max(0, seconds))
 
-        case "computer.inspect":
+        case "computer.inspect", "computer.label":
             return nil
+
+        case "computer.hotkey":
+            if (command["name"] as? String)?.lowercased() == "spotlight" {
+                return .swipe(.down)
+            }
+            throw LiveBrainError.unsupportedCommand("Unsupported computer.hotkey")
 
         case "computer.confirm":
             let reason = (command["reason"] ?? command["message"] ?? command["description"]) as? String
@@ -193,6 +199,8 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
     private var decoder = SkydiveCommandDecoder()
     private var receiveTask: Task<Void, Never>?
     private var processedCommandReceipts: [String: LiveCommandReceipt] = [:]
+    private var issuedCommandIDs: Set<String> = []
+    private var sessionOriginUptime: Double = 0
     private var isConnected = false
 
     public init(
@@ -210,8 +218,12 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
         guard let token = try secretProvider.secret(for: .chatgptSkydiveToken), !token.isEmpty else {
             throw LiveBrainError.missingSecret(.chatgptSkydiveToken)
         }
+        receiveTask?.cancel()
+        receiveTask = nil
         decoder = SkydiveCommandDecoder(width: configuration.viewportWidth, height: configuration.viewportHeight)
         processedCommandReceipts.removeAll()
+        issuedCommandIDs.removeAll()
+        sessionOriginUptime = ProcessInfo.processInfo.systemUptime
 
         try await transport.connect(
             token: token,
@@ -219,6 +231,7 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
             viewportHeight: configuration.viewportHeight
         )
         isConnected = true
+        sessionOriginUptime = ProcessInfo.processInfo.systemUptime
         KairosLog.info(.brain, source: "SkydiveBrain", "Connected", metadata: [
             "viewport": "\(configuration.viewportWidth)x\(configuration.viewportHeight)"
         ])
@@ -233,6 +246,8 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
         receiveTask?.cancel()
         receiveTask = nil
         isConnected = false
+        processedCommandReceipts.removeAll()
+        issuedCommandIDs.removeAll()
         await transport.disconnect()
         continuation.yield(.disconnected(reason: "Disconnected by client"))
         continuation.finish()
@@ -253,23 +268,27 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
         try await transport.sendAudioPCM16(pcmData, sampleRate: sampleRate)
     }
 
+    /// ChatGPT Skydive (`/realtime/sd`) uses a computer-profile DataChannel 0 that ONLY accepts
+    /// `computer.command.results` (all voice input travels on the WebRTC mic track).
+    /// Sending `conversation.item.create` causes the server to reply with
+    /// `"Expected a valid computer-profile event."`, so this is intentionally a no-op.
     public func commitAudioTurn(userText: String?) async throws {
         guard isConnected else { throw LiveBrainError.notConnected }
-        if let userText, !userText.isEmpty {
-            let payload: [String: Any] = [
-                "type": "conversation.item.create",
-                "event_id": UUID().uuidString,
-                "text": userText,
-            ]
-            let data = try JSONSerialization.data(withJSONObject: payload)
-            try await transport.sendDataChannelMessage(data)
-        }
     }
 
     public func sendCommandResults(_ results: [LiveCommandReceipt]) async throws {
         guard isConnected else { throw LiveBrainError.notConnected }
         var serialized: [[String: Any]] = []
-        for receipt in results {
+        for var receipt in results {
+            guard issuedCommandIDs.contains(receipt.commandID) else {
+                KairosLog.warn(.webrtc, source: "SkydiveBrain", "Skipping receipt for unissued/stale command_id", metadata: [
+                    "id": receipt.commandID
+                ])
+                continue
+            }
+            if receipt.timestampMicros <= 0 {
+                receipt.timestampMicros = currentTimestampMicros()
+            }
             processedCommandReceipts[receipt.commandID] = receipt
             var item: [String: Any] = [
                 "command_id": receipt.commandID,
@@ -281,6 +300,7 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
             }
             serialized.append(item)
         }
+        guard !serialized.isEmpty else { return }
         let reply: [String: Any] = [
             "type": "computer.command.results",
             "event_id": UUID().uuidString,
@@ -289,6 +309,11 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
         ]
         let data = try JSONSerialization.data(withJSONObject: reply)
         try await transport.sendDataChannelMessage(data)
+    }
+
+    private func currentTimestampMicros() -> Int64 {
+        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - sessionOriginUptime)
+        return Int64(elapsed * 1_000_000)
     }
 
     /// Dynamically updates screen dimensions on portrait/landscape changes without tearing down WebRTC.
@@ -306,53 +331,113 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
     private func consumeDataChannel() async {
         for await data in transport.incomingMessages {
             if Task.isCancelled { break }
-            handleIncomingData(data)
+            await handleIncomingData(data)
         }
         if isConnected {
             isConnected = false
+            processedCommandReceipts.removeAll()
+            issuedCommandIDs.removeAll()
             KairosLog.warn(.webrtc, source: "SkydiveBrain", "DataChannel stream closed")
             continuation.yield(.disconnected(reason: "DataChannel closed"))
         }
     }
 
-    private func handleIncomingData(_ data: Data) {
+    private func handleIncomingData(_ data: Data) async {
         guard let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = event["type"] as? String
         else { return }
 
         switch type {
-        case "session.closed", "error":
+        case "session.closed":
             let errDict = event["error"] as? [String: Any]
             let message = (event["message"] as? String)
                 ?? (errDict?["message"] as? String)
-                ?? "Skydive session ended (\(type))"
-            KairosLog.error(.webrtc, source: "SkydiveBrain", "Received \(type): \(message)")
+                ?? "Skydive session ended (session.closed)"
+            KairosLog.error(.webrtc, source: "SkydiveBrain", "Received session.closed: \(message)")
             isConnected = false
+            processedCommandReceipts.removeAll()
+            issuedCommandIDs.removeAll()
+            await transport.disconnect()
             continuation.yield(.disconnected(reason: message))
+
+        case "error":
+            let errDict = event["error"] as? [String: Any]
+            let message = (event["message"] as? String)
+                ?? (errDict?["message"] as? String)
+                ?? "Skydive protocol error"
+            let channelStillOpen = await transport.isChannelOpen
+            KairosLog.error(.webrtc, source: "SkydiveBrain", "Received error: \(message)", metadata: [
+                "channelOpen": "\(channelStillOpen)"
+            ])
+            if channelStillOpen {
+                // Keep the WebRTC session alive on non-fatal server protocol errors.
+                continuation.yield(.error(message))
+            } else {
+                isConnected = false
+                processedCommandReceipts.removeAll()
+                issuedCommandIDs.removeAll()
+                await transport.disconnect()
+                continuation.yield(.disconnected(reason: message))
+            }
+
+        case "computer.safety.started":
+            KairosLog.debug(.webrtc, source: "SkydiveBrain", "Safety check started")
+
+        case "computer.safety.finished":
+            let outcome = event["outcome"] as? String ?? "ok"
+            if outcome == "blocked" {
+                KairosLog.warn(.webrtc, source: "SkydiveBrain", "Safety check blocked action")
+                continuation.yield(.error("OpenAI safety check blocked the action"))
+            } else {
+                KairosLog.debug(.webrtc, source: "SkydiveBrain", "Safety check finished", metadata: ["outcome": outcome])
+            }
 
         case "computer.commands":
             guard let updates = event["updates"] as? [[String: Any]] else { return }
             KairosLog.info(.webrtc, source: "SkydiveBrain", "Received computer.commands", metadata: ["updates": "\(updates.count)"])
+            var immediateReceipts: [LiveCommandReceipt] = []
             for item in updates where item["op"] as? String == "ready" {
                 guard let id = item["command_id"] as? String, !id.isEmpty,
                       let body = item["command"] as? [String: Any]
                 else { continue }
 
-                if processedCommandReceipts[id] != nil { continue }
+                issuedCommandIDs.insert(id)
 
-                if body["type"] as? String == "computer.hangup" {
+                if let cached = processedCommandReceipts[id] {
+                    immediateReceipts.append(cached)
+                    continue
+                }
+
+                let commandType = body["type"] as? String ?? "?"
+                if commandType == "computer.hangup" {
                     KairosLog.info(.brain, source: "SkydiveBrain", "Decoded command: computer.hangup", metadata: ["id": id])
-                    continuation.yield(.action(commandID: id, action: .done(summary: "Session finished")))
+                    immediateReceipts.append(LiveCommandReceipt(commandID: id, succeeded: true, timestampMicros: currentTimestampMicros()))
+                    continuation.yield(.action(commandID: nil, action: .done(summary: "Session finished")))
                     continue
                 }
                 do {
                     if let action = try decoder.decode(body) {
-                        KairosLog.info(.brain, source: "SkydiveBrain", "Decoded command: \(body["type"] as? String ?? "?") -> \(action)", metadata: ["id": id])
+                        KairosLog.info(.brain, source: "SkydiveBrain", "Decoded command: \(commandType) -> \(action)", metadata: ["id": id])
                         continuation.yield(.action(commandID: id, action: action))
+                    } else {
+                        KairosLog.debug(.brain, source: "SkydiveBrain", "Acknowledged no-op command: \(commandType)", metadata: ["id": id])
+                        immediateReceipts.append(LiveCommandReceipt(commandID: id, succeeded: true, timestampMicros: currentTimestampMicros()))
                     }
                 } catch {
-                    KairosLog.error(.brain, source: "SkydiveBrain", "Decode failed: \(error.localizedDescription)", metadata: ["id": id])
-                    continuation.yield(.error(error.localizedDescription))
+                    KairosLog.warn(.brain, source: "SkydiveBrain", "Unsupported command \(commandType) (replying execution_failed): \(error.localizedDescription)", metadata: ["id": id])
+                    immediateReceipts.append(LiveCommandReceipt(
+                        commandID: id,
+                        succeeded: false,
+                        errorCode: "execution_failed",
+                        timestampMicros: currentTimestampMicros()
+                    ))
+                }
+            }
+            if !immediateReceipts.isEmpty {
+                do {
+                    try await sendCommandResults(immediateReceipts)
+                } catch {
+                    KairosLog.warn(.webrtc, source: "SkydiveBrain", "Failed sending immediate receipts: \(error.localizedDescription)")
                 }
             }
 

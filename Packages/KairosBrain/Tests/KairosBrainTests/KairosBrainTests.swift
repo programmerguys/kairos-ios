@@ -336,6 +336,108 @@ struct ChatGPTSkydiveBrainTests {
 
         await brain.disconnect()
     }
+
+    @Test("Never sends conversation.item.create and filters stale/unissued command_ids")
+    func skydiveComputerProfileProtocolGuards() async throws {
+        let transport = MockSkydiveTransport()
+        let secrets = InMemorySecretProvider([.chatgptSkydiveToken: "test-skydive-token"])
+        let brain = ChatGPTSkydiveBrain(transport: transport, secretProvider: secrets)
+
+        try await brain.connect(configuration: LiveBrainSessionConfig(
+            sessionID: "s-sky-2",
+            viewportWidth: 720,
+            viewportHeight: 1048
+        ))
+
+        // commitAudioTurn must be a no-op on Skydive's computer-profile DataChannel.
+        try await brain.commitAudioTurn(userText: "返回桌面")
+        #expect(await transport.sentChannelMessages.isEmpty)
+
+        // Attempting to send a stale/unissued command_id must be silently skipped (never triggers "Command was not issued.").
+        try await brain.sendCommandResults([LiveCommandReceipt(commandID: "cmd-stale-from-prev-session", succeeded: true)])
+        #expect(await transport.sentChannelMessages.isEmpty)
+
+        await brain.disconnect()
+    }
+
+    @Test("Acknowledges computer.label as succeeded, unsupported commands as execution_failed, and survives non-fatal error events")
+    func skydiveLabelUnsupportedAndNonFatalErrors() async throws {
+        let transport = MockSkydiveTransport()
+        let secrets = InMemorySecretProvider([.chatgptSkydiveToken: "test-skydive-token"])
+        let brain = ChatGPTSkydiveBrain(transport: transport, secretProvider: secrets)
+
+        try await brain.connect(configuration: LiveBrainSessionConfig(
+            sessionID: "s-sky-3",
+            viewportWidth: 720,
+            viewportHeight: 1048
+        ))
+
+        let collected = Task<[LiveBrainEvent], Never> {
+            var list: [LiveBrainEvent] = []
+            for await event in brain.events {
+                list.append(event)
+                if case .action(_, .home) = event {
+                    break
+                }
+            }
+            return list
+        }
+
+        // 1. computer.label -> immediate succeeded receipt
+        let labelData = try JSONSerialization.data(withJSONObject: [
+            "type": "computer.commands",
+            "updates": [
+                ["op": "ready", "command_id": "cmd-label-1", "command": ["type": "computer.label", "text": "Home"]],
+            ],
+        ])
+        await transport.pushServerData(labelData)
+
+        // 2. unknown command -> immediate execution_failed receipt (no fatal disconnect)
+        let unknownData = try JSONSerialization.data(withJSONObject: [
+            "type": "computer.commands",
+            "updates": [
+                ["op": "ready", "command_id": "cmd-unknown-1", "command": ["type": "computer.alien_op"]],
+            ],
+        ])
+        await transport.pushServerData(unknownData)
+
+        // 3. non-fatal server error while channel is still open -> emits .error, does NOT disconnect
+        let errData = try JSONSerialization.data(withJSONObject: [
+            "type": "error",
+            "error": ["message": "Transient protocol warning"],
+        ])
+        await transport.pushServerData(errData)
+
+        // 4. subsequent home command still works cleanly!
+        let homeData = try JSONSerialization.data(withJSONObject: [
+            "type": "computer.commands",
+            "updates": [
+                ["op": "ready", "command_id": "cmd-home-1", "command": ["type": "computer.press", "key": "home"]],
+            ],
+        ])
+        await transport.pushServerData(homeData)
+
+        let events = await collected.value
+        #expect(events.contains(.error("Transient protocol warning")))
+        #expect(events.contains(.action(commandID: "cmd-home-1", action: .home)))
+        #expect(!events.contains { if case .disconnected = $0 { return true } else { return false } })
+
+        // Verify the two immediate receipts sent over DataChannel 0
+        let sent = await transport.sentChannelMessages
+        #expect(sent.count == 2)
+        let r0 = try JSONSerialization.jsonObject(with: sent[0]) as? [String: Any]
+        let r0Item = (r0?["results"] as? [[String: Any]])?.first
+        #expect(r0Item?["command_id"] as? String == "cmd-label-1")
+        #expect(r0Item?["status"] as? String == "succeeded")
+
+        let r1 = try JSONSerialization.jsonObject(with: sent[1]) as? [String: Any]
+        let r1Item = (r1?["results"] as? [[String: Any]])?.first
+        #expect(r1Item?["command_id"] as? String == "cmd-unknown-1")
+        #expect(r1Item?["status"] as? String == "failed")
+        #expect(r1Item?["code"] as? String == "execution_failed")
+
+        await brain.disconnect()
+    }
 }
 
 // MARK: - GeminiQuotaLedger & GeminiLiveDuplexBrain Tests

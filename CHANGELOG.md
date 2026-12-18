@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.5] - 2026-12-19
+
+### Fixed
+- **Eliminated `"Command was not issued."` & `"Expected a valid computer-profile event."` disconnects in ChatGPT Skydive**:
+  - `ChatGPTSkydiveBrain.commitAudioTurn` is now a no-op so Kairos never sends invalid `conversation.item.create` events over Skydive's computer-profile DataChannel 0.
+  - `ChatGPTSkydiveBrain` tracks active session `issuedCommandIDs` and session-relative microsecond timestamps, filtering out any stale/unissued `command_id` across reconnects so `"Command was not issued."` cannot occur.
+  - `LiveBrainActionModel` now clears `pendingReceipts` and `heldActions` on connect/disconnect/shutdown, sends the settled post-action screen frame *before* flushing `computer.command.results`, and records receipts only after actions are yielded to `AgentLoop` (with `execution_failed` reply if a phone action fails mid-batch).
+  - Added clean Skydive quiet-idle turn completion (`skydiveIdleTimeout`) so `AgentLoop` returns smoothly to `.listening` after single-step commands like「返回桌面」instead of looping or hanging in「思考中」.
+- **Supported `computer.label`, no-op receipts, and non-fatal DataChannel errors**:
+  - `SkydiveCommandDecoder` now recognizes `computer.label` (no-op) and `computer.hotkey` (`spotlight`); `ChatGPTSkydiveBrain` immediately acknowledges no-op commands (`computer.label`, `computer.move`, `computer.inspect`) with `succeeded` and unknown commands with `execution_failed` instead of failing or stalling.
+  - Non-fatal DataChannel `"error"` events while the channel remains open no longer tear down the WebRTC call or turn the home screen red; fatal disconnects (`session.closed`, ICE/DC close) now cleanly tear down `liveModel`, `loop`, and `screenPump` so no zombie WebRTC session lingers in the background.
+
 ## [0.1.4] - 2026-12-19
 
 ### Fixed

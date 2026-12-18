@@ -699,9 +699,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             transport.onStateError = { [weak self] reason in
                 guard let self, self.sessionActive, self.usesExternalWebRTCMic else { return }
                 KairosLog.error(.webrtc, source: "Coordinator", "Skydive transport error: \(reason)")
-                self.sessionActive = false
-                self.audioLevel = 0
-                self.setPhase(.error(message: reason))
+                self.tearDownAfterDisconnect(message: reason)
             }
             skydiveTransport = transport
             startScreenPump(into: transport)
@@ -804,9 +802,13 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             setPhase(.confirming(actionSummary: detail.isEmpty ? "高危操作" : detail,
                                  countdown: Int((status.countdown ?? 0).rounded(.up))))
         case .done:
-            let label = Self.localized(status.label)
-            setPhase(.acting(summary: detail.isEmpty ? label : "\(label) · \(detail)"))
-            if status.label == "Done" { speakReply(detail) }
+            if detail.isEmpty, usesExternalWebRTCMic {
+                setPhase(.listening)
+            } else {
+                let label = Self.localized(status.label)
+                setPhase(.acting(summary: detail.isEmpty ? label : "\(label) · \(detail)"))
+                if status.label == "Done" { speakReply(detail) }
+            }
         case .error:
             setPhase(.error(message: detail.isEmpty ? Self.localized(status.label) : detail))
         }
@@ -883,16 +885,40 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         case .disconnected(let reason):
             KairosLog.error(.brain, source: "Coordinator", "Brain disconnected: \(reason)")
             if sessionActive {
-                sessionActive = false
-                audioLevel = 0
-                setPhase(.error(message: "连接断开：\(reason)"))
+                tearDownAfterDisconnect(message: "连接断开：\(reason)")
             }
         case .error(let message):
-            KairosLog.error(.brain, source: "Coordinator", "Brain error: \(message)")
-            if sessionActive {
-                setPhase(.error(message: message))
+            if usesExternalWebRTCMic {
+                // Non-fatal Skydive DataChannel / command error: keep the WebRTC session alive.
+                KairosLog.warn(.brain, source: "Coordinator", "Non-fatal Skydive error: \(message)")
+            } else {
+                KairosLog.error(.brain, source: "Coordinator", "Brain error: \(message)")
+                if sessionActive {
+                    setPhase(.error(message: message))
+                }
             }
         }
+    }
+
+    /// Fully tears down the active brain/loop/transport on fatal disconnect so no zombie WebRTC
+    /// session remains in the background and the next Start builds a fresh session cleanly.
+    private func tearDownAfterDisconnect(message: String) {
+        sessionActive = false
+        audioLevel = 0
+        let activeLoop = loop
+        let live = liveModel
+        loop = nil
+        liveModel = nil
+        skydiveTransport = nil
+        pumps.forEach { $0.cancel() }
+        pumps.removeAll()
+        screenPump?.cancel()
+        screenPump = nil
+        Task {
+            await activeLoop?.stop()
+            await live?.shutdown()
+        }
+        setPhase(.error(message: message))
     }
 
     private func addCost(_ usd: Double, tokens: ModalityTokens, audioSeconds: Double) {
