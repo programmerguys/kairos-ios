@@ -420,7 +420,11 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
                         KairosLog.info(.brain, source: "SkydiveBrain", "Decoded command: \(commandType) -> \(action)", metadata: ["id": id])
                         continuation.yield(.action(commandID: id, action: action))
                     } else {
-                        KairosLog.debug(.brain, source: "SkydiveBrain", "Acknowledged no-op command: \(commandType)", metadata: ["id": id])
+                        var meta: [String: String] = ["id": id]
+                        if let labelText = (body["text"] ?? body["label"] ?? body["message"]) as? String, !labelText.isEmpty {
+                            meta["label"] = String(labelText.prefix(120))
+                        }
+                        KairosLog.debug(.brain, source: "SkydiveBrain", "Acknowledged no-op command: \(commandType)", metadata: meta)
                         immediateReceipts.append(LiveCommandReceipt(commandID: id, succeeded: true, timestampMicros: currentTimestampMicros()))
                     }
                 } catch {

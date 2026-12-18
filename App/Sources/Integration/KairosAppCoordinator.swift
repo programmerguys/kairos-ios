@@ -561,11 +561,17 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         screenPump?.cancel()
         screenPump = Task { [weak self, weak transport] in
             var last = Date.distantPast
+            var lastSize: (Int, Int) = (0, 0)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(150))
                 guard let self, let transport, transport.isChannelOpen,
                       let frame = self.deviceHub?.latestImage, frame.receivedAt > last else { continue }
                 last = frame.receivedAt
+                let w = frame.image.width, h = frame.image.height
+                if w > 1, h > 1, (w, h) != lastSize {
+                    lastSize = (w, h)
+                    await self.liveModel?.syncViewport(observationWidth: w, observationHeight: h)
+                }
                 await transport.pushScreen(frame.image, at: frame.receivedAt)
             }
         }

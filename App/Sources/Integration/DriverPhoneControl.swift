@@ -72,6 +72,13 @@ final class DriverPhoneControl: PhoneControl {
             onTouch?()
             return
         }
+        if case .enter = action, let buttons = driver as? PhoneHardwareButtons {
+            guard driver.state.isReady, driver.inputReady else { throw PhoneControlError.notReady }
+            try await buttons.pressReturn()
+            feedback.began(at: Date())
+            onTouch?()
+            return
+        }
         for step in try Self.phoneActions(for: action, on: observation) {
             if case .wait(let seconds) = step {
                 try await Task.sleep(for: .seconds(seconds))

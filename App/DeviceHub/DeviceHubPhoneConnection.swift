@@ -29,6 +29,7 @@ import UniformTypeIdentifiers
 /// Hardware buttons a driver may offer beyond touch and text.
 @MainActor protocol PhoneHardwareButtons: AnyObject {
     func pressHome() async throws
+    func pressReturn() async throws
 }
 
 /// Kairos' real on-device driver: DeviceHub over the 10.7.0.1 developer-service route.
@@ -167,6 +168,12 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         try await session.command(.buttonTap(.home))
     }
 
+    func pressReturn() async throws {
+        guard let session = driver.session else { throw Failure.noSession }
+        KairosLog.info(.device, source: "DeviceHub", "HID pressReturn")
+        try await session.command(.keyTap(.return, modifiers: []))
+    }
+
     nonisolated static func describeInput(_ event: PhoneInputEvent, width: Int, height: Int) -> String {
         switch event {
         case let .tap(x, y):
@@ -184,8 +191,13 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
 
     /// Kairos' fractional input events -> DeviceHub commands in target pixels.
     nonisolated static func nativeCommand(_ event: PhoneInputEvent, width: Int, height: Int) -> DeviceCommand {
+        let maxX = Double(max(0, width - 1))
+        let maxY = Double(max(0, height - 1))
         func point(_ x: Double, _ y: Double) -> TargetPixelPoint {
-            TargetPixelPoint(x: x * Double(width), y: y * Double(height))
+            TargetPixelPoint(
+                x: min(maxX, max(0, x * Double(width))),
+                y: min(maxY, max(0, y * Double(height)))
+            )
         }
         switch event {
         case let .tap(x, y): return .tap(point(x, y))

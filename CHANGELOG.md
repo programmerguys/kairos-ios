@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.6] - 2026-12-19
+
+### Fixed
+- **Fixed pitch-black screenshots on unfolded iPhone Duo (`DeviceHubFFI` active display discovery)**:
+  - On foldable iPhone Duo (iOS 27.3), Display 1 (`LCD`, primary, `1398×2034`) has its backlight turned off while unfolded, whereas Display 2 (`LCD-1`, `2853×2007` landscape) is `active: true` / `backlightState: activeOn`. Passing `None` for `displayUniqueID` caused CoreDevice `screencaptureservice` to capture the turned-off outer screen (37 KB solid black PNG), leaving OpenAI Skydive blind and unable to see or tap app icons like WeChat.
+  - `DeviceHubFFI` now queries `com.apple.coredevice.feature.getdisplayinfo` over RSD to select the active, lit display's `uniqueId`, passes it to `ScreenCaptureServiceClient::take_screenshot`, and refreshes it periodically (and on capture errors) so folding/unfolding mid-session switches displays seamlessly.
+- **Synchronized Skydive viewport & coordinate mapping on fold/unfold**:
+  - `KairosAppCoordinator.startScreenPump` now syncs `LiveBrainActionModel` and `ChatGPTSkydiveBrain`'s `SkydiveCommandDecoder` immediately whenever the live `DeviceHub` frame geometry changes (e.g. `1398×2034` ↔ `2853×2007` → `720×1048` ↔ `720×506`), preventing stale viewport clamping on the first tap after unfolding.
+  - Clamped `DeviceHubPhoneConnection.nativeCommand` target pixel coordinates to `[0, width-1] × [0, height-1]` to prevent edge-tap `.invalidCoordinate` errors.
+- **Enabled Return/Enter key delivery & smoother multi-step turns**:
+  - Wired `.enter` (`computer.press` `key: "enter"` / `"return"`) through `DriverPhoneControl` → `DeviceHubPhoneConnection.pressReturn()` (`.keyTap(.return, modifiers: [])`) so Spotlight search + Enter works end-to-end.
+  - Increased `skydiveIdleTimeout` from `2.2s` to `3.5s` and logged `computer.label` text for diagnostics.
+
 ## [0.1.5] - 2026-12-19
 
 ### Fixed

@@ -438,6 +438,75 @@ struct ChatGPTSkydiveBrainTests {
 
         await brain.disconnect()
     }
+
+    @Test("Dynamic fold/unfold viewport resize and multi-step home -> spotlight -> type -> enter -> click sequence")
+    func skydiveDynamicFoldUnfoldAndMultiStepSequence() async throws {
+        let transport = MockSkydiveTransport()
+        let secrets = InMemorySecretProvider([.chatgptSkydiveToken: "test-skydive-token"])
+        let brain = ChatGPTSkydiveBrain(transport: transport, secretProvider: secrets)
+
+        // Start connected with folded/default portrait viewport, then switch to unfolded iPhone Duo landscape (720x506).
+        try await brain.connect(configuration: LiveBrainSessionConfig(
+            sessionID: "s-sky-duo",
+            viewportWidth: 720,
+            viewportHeight: 1560
+        ))
+        await brain.updateViewportSize(width: 720, height: 506)
+        let landscapeVP = await brain.currentViewportSize()
+        #expect(landscapeVP.width == 720 && landscapeVP.height == 506)
+
+        let collected = Task<[Action], Never> {
+            var actions: [Action] = []
+            for await event in brain.events {
+                if case .action(_, let action) = event {
+                    actions.append(action)
+                    if actions.count == 5 { break }
+                }
+            }
+            return actions
+        }
+
+        let cmds: [[String: Any]] = [
+            ["op": "ready", "command_id": "cmd-1", "command": ["type": "computer.press", "key": "home"]],
+            ["op": "ready", "command_id": "cmd-2", "command": ["type": "computer.hotkey", "name": "spotlight"]],
+            ["op": "ready", "command_id": "cmd-3", "command": ["type": "computer.text", "text": "WeChat"]],
+            ["op": "ready", "command_id": "cmd-4", "command": ["type": "computer.press", "key": "enter"]],
+            ["op": "ready", "command_id": "cmd-5", "command": ["type": "computer.click", "x": 640, "y": 480]],
+        ]
+        for item in cmds {
+            let data = try JSONSerialization.data(withJSONObject: ["type": "computer.commands", "updates": [item]])
+            await transport.pushServerData(data)
+        }
+
+        let actions = await collected.value
+        #expect(actions == [
+            .home,
+            .swipe(.down),
+            .type(text: "WeChat"),
+            .enter,
+            .tapPoint(x: 640, y: 480),
+        ])
+
+        // Verify fold back to 720x1048 accepts y > 506 without stale landscape clamping.
+        await brain.updateViewportSize(width: 720, height: 1048)
+        let foldedTask = Task<Action?, Never> {
+            for await event in brain.events {
+                if case .action(_, let action) = event { return action }
+            }
+            return nil
+        }
+        let foldedClick = try JSONSerialization.data(withJSONObject: [
+            "type": "computer.commands",
+            "updates": [
+                ["op": "ready", "command_id": "cmd-6", "command": ["type": "computer.click", "x": 360, "y": 900]],
+            ],
+        ])
+        await transport.pushServerData(foldedClick)
+        let foldedAction = await foldedTask.value
+        #expect(foldedAction == .tapPoint(x: 360, y: 900))
+
+        await brain.disconnect()
+    }
 }
 
 // MARK: - GeminiQuotaLedger & GeminiLiveDuplexBrain Tests

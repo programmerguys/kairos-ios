@@ -40,7 +40,7 @@ actor LiveBrainActionModel: ActionModel {
     /// instead of being dropped; anything older than `heldActionTTL` is discarded as stale.
     private var heldActions: [(commandID: String?, action: Action, at: ContinuousClock.Instant)] = []
     private let heldActionTTL: Duration = .seconds(4)
-    private let skydiveIdleTimeout: Duration = .milliseconds(2200)
+    private let skydiveIdleTimeout: Duration = .milliseconds(3500)
     private var tokens = ModalityTokens()
     /// For `.chatgptSkydive`, video frames & model coordinates run at 720px width while `AgentLoop`
     /// observations use raw capture dimensions; we map `.tapPoint` coordinates back cleanly.
@@ -84,6 +84,17 @@ actor LiveBrainActionModel: ActionModel {
         let target = targetViewport(obsWidth: obsW, obsHeight: obsH)
         modelViewport = target
         try await connectIfNeeded(goal: "", width: target.width, height: target.height)
+    }
+
+    /// Keeps decoder & coordinate mapping in sync with live DeviceHub frames pushed directly to
+    /// WebRTC (e.g. when iPhone Duo folds/unfolds or connects after WebRTC is already up).
+    func syncViewport(observationWidth: Int, observationHeight: Int) async {
+        let obsW = max(2, observationWidth), obsH = max(2, observationHeight)
+        observationViewport = (Double(obsW), Double(obsH))
+        let target = targetViewport(obsWidth: obsW, obsHeight: obsH)
+        guard target != modelViewport else { return }
+        modelViewport = target
+        await brain.updateViewportSize(width: target.width, height: target.height)
     }
 
     // MARK: Turn lifecycle
