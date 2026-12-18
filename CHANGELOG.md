@@ -1,0 +1,51 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+- UI v2: light paper design system (`KairosTheme`, `KairosGlassOrb` porcelain cradle, home, drawer,
+  Live Activity) and the v2 app icon (`Scripts/make-app-icon-v2.swift`).
+- Real ChatGPT Skydive transport: `SkydiveWebRTCTransport` (stasel/WebRTC 159.0.0; mic + screen
+  tracks, negotiated DataChannel 0) and `ChatGPTAccount` (device-code and browser PKCE sign-in,
+  refresh, SDP exchange). The drawer has ChatGPT sign-in / sign-out.
+- Real-device driver: `DeviceHubPhoneConnection` (DeviceHub + Rust idevice bridge) as the
+  `PhoneControlDriver`: 6-digit Developer Mode pairing, live frames, touch, text and Home.
+  `Scripts/bootstrap-devicehub.sh` fetches and builds it (resolves the rustup toolchain itself).
+- Original vector glyphs drawn in code (`KairosBrandGlyphs.swift`) for the four brains, Fish Audio,
+  native / on-device voice, loopback and recording: in the home status capsule, the brain cards,
+  the drawer group headers, a new voice-engine picker and the API key rows. Light and dark adaptive.
+- Realtime actions issued between turns are replayed when the next turn opens (4 s freshness).
+
+### Changed
+- The app target requires iOS 27 (DeviceHubKit); the five packages still support iOS 17 / macOS 14.
+- The OpenAI API-key slot is gone: ChatGPT Skydive signs in with a ChatGPT account.
+
+### Fixed
+- A 1–2 px dot at the centre of the orb: the core's apex normal had the opposite sign of its first
+  ring, so the interpolated normal crossed zero and `normalize()` produced NaN.
+
+## [0.1.0] - 2026-12-18
+
+### Added
+- Five Swift packages: `KairosTunnel` (dual-channel loopback + packet tunnel), `KairosDriver`
+  (phone-control seam, input delivery, rotation-safe rendering), `KairosBrain` (ChatGPT Skydive,
+  Qwen-Omni realtime with a sliding window, Gemini Live with a `$100` quota ledger, local VLM;
+  JSONL diagnostics), `KairosLoop` (AI-native agent loop, 3-second risk countdown), `KairosSpeech`
+  (AEC audio session, TTS router with Fish Audio fallback, passive screen recorder).
+- `KairosAppCoordinator` wires the packages end to end. It also adapts realtime brains to the loop,
+  bridges the loop to `PhoneControlDriver`, and adds a Keychain secret store, on-device speech with
+  voice-processing AEC, a bypass audio mix for recordings, and Live Activity Stop / Cancel.
+- Minimal home screen (glass orb, status capsule, floating dock) and a progressive drawer
+  (brains, loopback, voice, recording, cost ledger, API keys).
+- Original app icon (light / dark / tinted) and Metal glass orb, generated in code.
+- Ad Hoc packaging script with cloud-managed signing and an `itms-services` manifest.
+- Open-source docs, CI (package tests, unsigned simulator + device builds, `Scripts/scan-repo.sh`), issue and PR templates.
+
+### Removed
+- The unused `group.io.haipro.kairos` App Group entitlement. No code read it, and App Store Connect
+  API keys cannot manage App Groups (`xcbuild/v1/appGroups` answers 401), which blocked
+  cloud-signed Ad Hoc exports.

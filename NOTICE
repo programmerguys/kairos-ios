@@ -1,0 +1,19 @@
+Kairos
+Copyright 2026 CyberPoet LLC and the Kairos contributors.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software derived from:
+
+  cell-use / skydive-ios (https://github.com/JuanQuenga/skydive-ios)
+  Copyright 2026 Raynan Wuyep and cell-use contributors.
+  Licensed under the Apache License, Version 2.0. Upstream NOTICE: Licenses/cell-use-NOTICE.txt
+
+  Stardive (https://github.com/DanielOu1208/stardive)
+  Copyright 2026 Daniel Ou.
+  Licensed under the Apache License, Version 2.0. Upstream NOTICE: Licenses/stardive-NOTICE.txt
+
+No logo, icon, mark or artwork from these projects is included. The Kairos app icon and glass
+orb are original works generated in code.
+
+See THIRD_PARTY_NOTICES.md for the files involved and the changes made.

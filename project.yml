@@ -1,0 +1,222 @@
+name: Kairos
+options:
+  bundleIdPrefix: io.haipro
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    DEVELOPMENT_TEAM: 79G6523CV6          # CyberPoet LLC (public team id, not a secret)
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+packages:
+  KairosTunnel:
+    path: Packages/KairosTunnel
+  KairosDriver:
+    path: Packages/KairosDriver
+  KairosBrain:
+    path: Packages/KairosBrain
+  KairosLoop:
+    path: Packages/KairosLoop
+  KairosSpeech:
+    path: Packages/KairosSpeech
+  # ChatGPT Skydive transport (BSD-3-Clause binary WebRTC build), pinned like upstream skydive-ios.
+  WebRTC:
+    url: https://github.com/stasel/WebRTC.git
+    exactVersion: 159.0.0
+  # Real-device driver. Fetched + built by Scripts/bootstrap-devicehub.sh into the gitignored .build/.
+  DeviceHubKit:
+    path: .build/devicehub/Packages/DeviceHubKit
+
+targets:
+  # DeviceHub's private media receiver + Swift glue over the Rust idevice bridge (MIT, pinned).
+  DeviceHubPrivateMedia:
+    type: framework
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: .build/devicehub/Sources/DeviceHubPrivateMedia/DHAVConferenceReceiver.mm
+      - path: .build/devicehub/Sources/DeviceHubPrivateMedia/include
+        headerVisibility: public
+    dependencies:
+      - sdk: Foundation.framework
+      - sdk: QuartzCore.framework
+    settings:
+      base:
+        CLANG_CXX_LANGUAGE_STANDARD: "c++20"
+        CLANG_ENABLE_MODULES: YES
+        CLANG_ENABLE_OBJC_ARC: YES
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+        MACH_O_TYPE: staticlib
+        PRODUCT_MODULE_NAME: DeviceHubPrivateMedia
+        SKIP_INSTALL: YES
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+
+  DeviceHubLive:
+    type: library.static
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: .build/devicehub/Sources/DeviceHubLive
+    dependencies:
+      - framework: .build/devicehub/Rust/Artifacts/DeviceHubFFI.xcframework
+        embed: false
+        link: false
+      - target: DeviceHubPrivateMedia
+        link: false
+      - package: DeviceHubKit
+        product: DeviceHubCore
+        link: false
+      - package: DeviceHubKit
+        product: DeviceHubClient
+        link: false
+      - package: DeviceHubKit
+        product: DeviceHubDiagnostics
+        link: false
+      - package: DeviceHubKit
+        product: DeviceHubPersistence
+        link: false
+      - package: DeviceHubKit
+        product: DeviceHubTransport
+        link: false
+    settings:
+      base:
+        DEFINES_MODULE: YES
+        PRODUCT_MODULE_NAME: DeviceHubLive
+        SKIP_INSTALL: YES
+        SWIFT_INSTALL_OBJC_HEADER: NO
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+
+  KairosApp:
+    type: application
+    platform: iOS
+    # DeviceHubKit (the real-device driver) requires iOS 27; the five Kairos packages stay iOS 17.
+    deploymentTarget: "27.0"
+    sources:
+      - path: App/Sources
+      - path: App/DeviceHub
+      - path: App/Resources
+        optional: true
+      - path: Shared
+      - path: .build/devicehub/Licenses
+        buildPhase: resources
+        type: folder
+    dependencies:
+      - target: DeviceHubLive
+        embed: false
+      - target: DeviceHubPrivateMedia
+        embed: false
+      - framework: .build/devicehub/Rust/Artifacts/DeviceHubFFI.xcframework
+        embed: false
+      - package: WebRTC
+      - package: DeviceHubKit
+        product: DeviceHubMedia
+      - package: DeviceHubKit
+        product: DeviceHubCore
+      - package: DeviceHubKit
+        product: DeviceHubClient
+      - package: DeviceHubKit
+        product: DeviceHubDiagnostics
+      - package: DeviceHubKit
+        product: DeviceHubPersistence
+      - package: DeviceHubKit
+        product: DeviceHubTransport
+      - package: KairosTunnel
+      - package: KairosDriver
+      - package: KairosBrain
+      - package: KairosLoop
+      - package: KairosSpeech
+      - target: KairosTunnelExtension
+        embed: true
+        codeSign: true
+      - target: KairosActivityExtension
+        embed: true
+        codeSign: true
+    entitlements:
+      path: Entitlements/KairosApp.entitlements
+      properties:
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Kairos
+        UILaunchScreen: {}
+        UIApplicationSupportsIndirectInputEvents: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        NSSupportsLiveActivities: true
+        NSLocalNetworkUsageDescription: Kairos 通过本机回环连接这台 iPhone 的开发者服务以执行你交代的操作。
+        NSMicrophoneUsageDescription: Kairos 需要听到你说的话，才能替你操作手机。
+        NSSpeechRecognitionUsageDescription: Kairos 在本机把你说的话转成文字，交给你选择的大脑理解。
+        NSPhotoLibraryAddUsageDescription: 开启自动录屏后，Kairos 把操作过程的录屏存入你的相册。
+        UIBackgroundModes: [audio]
+        KairosTunnelBundleID: io.haipro.kairos.tunnel
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.haipro.kairos
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: YES
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+
+  KairosTunnelExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: TunnelExtension
+    dependencies:
+      - package: KairosTunnel
+      - sdk: NetworkExtension.framework
+    entitlements:
+      path: Entitlements/KairosTunnelExtension.entitlements
+      properties:
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+    info:
+      path: TunnelExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Kairos Tunnel
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KairosPacketTunnelProvider
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.haipro.kairos.tunnel
+        APPLICATION_EXTENSION_API_ONLY: YES
+
+  KairosActivityExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ActivityExtension
+      - path: Shared
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+    info:
+      path: ActivityExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Kairos Activity
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.haipro.kairos.activity
+        APPLICATION_EXTENSION_API_ONLY: YES
+
+schemes:
+  KairosApp:
+    build:
+      targets:
+        KairosApp: all
+    run:
+      config: Debug
+    archive:
+      config: Release

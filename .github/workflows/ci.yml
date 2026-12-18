@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  packages:
+    name: swift test (${{ matrix.package }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [KairosTunnel, KairosDriver, KairosBrain, KairosLoop, KairosSpeech]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - name: swift test
+        working-directory: Packages/${{ matrix.package }}
+        run: swift test
+
+  ios-build:
+    name: Unsigned iOS build (app + tunnel + activity)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Fetch and build the DeviceHub runtime
+        run: Scripts/bootstrap-devicehub.sh
+      - name: Generate project
+        run: xcodegen generate
+      - name: Build for iOS Simulator
+        run: |
+          set -o pipefail
+          xcodebuild -project Kairos.xcodeproj -scheme KairosApp \
+            -destination 'generic/platform=iOS Simulator' \
+            -skipMacroValidation -skipPackagePluginValidation \
+            CODE_SIGNING_ALLOWED=NO build | tail -n 40
+      - name: Build for iOS device (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild -project Kairos.xcodeproj -scheme KairosApp \
+            -destination 'generic/platform=iOS' \
+            -skipMacroValidation -skipPackagePluginValidation \
+            CODE_SIGNING_ALLOWED=NO build | tail -n 40
+
+  hygiene:
+    name: Secret and branding scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan
+        run: Scripts/scan-repo.sh

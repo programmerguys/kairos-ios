@@ -1,0 +1,316 @@
+// Derived from cell-use / skydive-ios (Runtime/Sources/CellUseRuntime/CellUseConnection.swift and
+// CellUseRuntime.swift @ ce85dbd4), Apache-2.0.
+// Copyright 2026 Raynan Wuyep and cell-use contributors. See Licenses/cell-use-NOTICE.txt.
+// Modified for Kairos (2026-12-18):
+// - The connection is also Kairos' `PhoneControlDriver`: AgentLoop (through DriverPhoneControl)
+//   pulls the freshest DeviceHub frame as PNG and pushes HID events, instead of upstream's
+//   CellUseRuntime / PhoneActionRunner owning the decision loop.
+// - No portrait lock: a landscape frame is a valid observation, and the screen size follows the
+//   newest frame so in-flight input for the old geometry is fenced by the caller.
+// - The embedded tunnel can be skipped when the user routes 10.7.0.1 through an external proxy.
+// - Adds a Home button (`DeviceCommand.buttonTap(.home)`) for the brains' `home` action.
+
+import DeviceHubClient
+import DeviceHubCore
+import DeviceHubDiagnostics
+import DeviceHubLive
+import DeviceHubMedia
+import DeviceHubPersistence
+import DeviceHubTransport
+import Foundation
+import ImageIO
+import KairosDriver
+import KairosTunnel
+import UIKit
+import UniformTypeIdentifiers
+
+/// Hardware buttons a driver may offer beyond touch and text.
+@MainActor protocol PhoneHardwareButtons: AnyObject {
+    func pressHome() async throws
+}
+
+/// Kairos' real on-device driver: DeviceHub over the 10.7.0.1 developer-service route.
+///
+/// ```
+/// pair()     ─▶ PairingRequest ─▶ Settings ▸ Developer Mode ▸ 6-digit code ─▶ Keychain vault
+/// connect()  ─▶ tunnel ─▶ availability ─▶ DeviceSession(frames, events) ─▶ state .ready
+/// capture()  ─▶ newest RemoteDisplayFrame ─▶ PNG
+/// send()     ─▶ DeviceCommand (tap / touch / key / release) in the frame's pixel space
+/// ```
+@MainActor
+final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
+    struct Configuration: Sendable {
+        var appName = "Kairos"
+        var providerBundleIdentifier = "io.haipro.kairos.tunnel"
+        /// Keep stable between releases: it names the Keychain vault holding the pairing record.
+        var pairingService = "io.haipro.kairos.devicehub.pairing"
+        var tunnel: TunnelConfiguration = .standard
+    }
+
+    enum Failure: Error, LocalizedError {
+        case noFrame, encodingFailed, noSession
+        var errorDescription: String? {
+            switch self {
+            case .noFrame: "还没有收到这台 iPhone 的最新画面"
+            case .encodingFailed: "截图编码失败"
+            case .noSession: "设备会话未连接"
+            }
+        }
+    }
+
+    let backend: PhoneControlBackend = .developerServices
+    private let driver: NativeConnectionDriver
+    private let setup: PhoneConnectionSetup
+
+    var state: PhoneConnectionState { setup.state }
+    var inputReady: Bool { driver.inputReady }
+    var currentScreenSize: PhoneScreenSize? {
+        driver.latestFrame.map { PhoneScreenSize(width: $0.image.width, height: $0.image.height) }
+    }
+    /// Newest live frame and its arrival time (fed straight to the Skydive video track).
+    var latestImage: (image: CGImage, receivedAt: Date)? {
+        driver.latestFrame.map { ($0.image, $0.metadata.receivedAt) }
+    }
+    var onStateChange: ((PhoneConnectionState) -> Void)? {
+        get { setup.onChange }
+        set { setup.onChange = newValue }
+    }
+
+    /// - Parameter useEmbeddedTunnel: asked at connect time; `false` when the user routes the
+    ///   developer-service address through an external proxy app instead.
+    init(configuration: Configuration = Configuration(),
+         useEmbeddedTunnel: @escaping @MainActor () -> Bool = { true }) throws {
+        let route = try ConnectionRoute(mode: .localVPN, peer: configuration.tunnel.deviceAddress)
+        let recorder = try ConnectionDiagnostics.makeRecorder()
+        let native = RoutedNativeClient.wrap(try NativeSessionClient.deviceHubLive(probeScreenshots: true),
+                                             route: route, diagnostics: RouteDiagnostics(mode: route.mode))
+        let transport = try DeviceHubTransportConfiguration(controllerDisplayName: configuration.appName,
+            controllerModel: "Mac17,7", remoteTargetPolicy: .authenticatedDevices)
+        let persistence = PairingPersistenceClient.live(descriptor: .pairingVault(service: configuration.pairingService))
+        let client = DeviceHubClient.live(nativeSessions: native, configuration: transport,
+                                          diagnostics: recorder, pairingPersistence: persistence)
+        driver = NativeConnectionDriver(client: client,
+            tunnel: CellUseTunnelController(providerBundleIdentifier: configuration.providerBundleIdentifier),
+            configuration: configuration.tunnel, displayName: configuration.appName,
+            useEmbeddedTunnel: useEmbeddedTunnel)
+        setup = PhoneConnectionSetup(driver: driver)
+    }
+
+    // MARK: Setup flow
+
+    /// Saved pairing -> connect. A missing pairing surfaces `.pairingRequired`.
+    func connect(deviceID: String?) async throws { setup.connect(deviceID: deviceID) }
+
+    /// User-initiated: shows the 6-digit code (state `.pairing(code:)`) to enter in Settings ▸
+    /// Privacy & Security ▸ Developer Mode, then continues straight into a connection.
+    func pair() { setup.pair() }
+
+    func disconnect() async { await setup.disconnect() }
+
+    // MARK: PhoneControlDriver
+
+    func capture(runID: UUID) async throws -> PhoneScreenCapture {
+        guard state.isReady, driver.session != nil else { throw PhoneControlError.notReady }
+        // A fresh frame normally arrives every ~65 ms; wait briefly after a touch or a rotation.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while driver.latestFrame.map({ Date().timeIntervalSince($0.metadata.receivedAt) > 1.5 }) ?? true {
+            guard ContinuousClock.now < deadline else { throw Failure.noFrame }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        guard let frame = driver.latestFrame else { throw Failure.noFrame }
+        guard let png = Self.encodePNG(frame.image) else { throw Failure.encodingFailed }
+        let age = Date().timeIntervalSince(frame.metadata.receivedAt)
+        let metadata = PhoneFrame(runID: runID, width: frame.image.width, height: frame.image.height,
+                                  capturedAt: ProcessInfo.processInfo.systemUptime - age,
+                                  portrait: frame.image.height >= frame.image.width)
+        return PhoneScreenCapture(frame: metadata, png: png)
+    }
+
+    func send(_ event: PhoneInputEvent) async throws {
+        guard let session = driver.session, let size = currentScreenSize else { throw Failure.noSession }
+        try await session.command(Self.nativeCommand(event, width: size.width, height: size.height))
+    }
+
+    func pressHome() async throws {
+        guard let session = driver.session else { throw Failure.noSession }
+        try await session.command(.buttonTap(.home))
+    }
+
+    // MARK: Mapping
+
+    /// Kairos' fractional input events -> DeviceHub commands in target pixels.
+    nonisolated static func nativeCommand(_ event: PhoneInputEvent, width: Int, height: Int) -> DeviceCommand {
+        func point(_ x: Double, _ y: Double) -> TargetPixelPoint {
+            TargetPixelPoint(x: x * Double(width), y: y * Double(height))
+        }
+        switch event {
+        case let .tap(x, y): return .tap(point(x, y))
+        case let .touch(x, y, phase):
+            let nativePhase: TouchPhase = switch phase { case .began: .began; case .moved: .moved; case .ended: .ended }
+            return .touch(TouchCommand(contactID: 0, point: point(x, y), phase: nativePhase))
+        case let .character(character): return .keyTap(.character(character), modifiers: [])
+        case .releaseAll: return .releaseAllInput
+        }
+    }
+
+    nonisolated static func encodePNG(_ image: CGImage) -> Data? {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data as CFMutableData,
+                UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return data as Data
+    }
+}
+
+// MARK: - DeviceHub connection backend
+
+@MainActor private final class NativeConnectionDriver: PhoneConnectionDriver {
+    var onEvent: ((PhoneConnectionEvent) -> Void)?
+    private(set) var session: DeviceSession?
+    private(set) var latestFrame: RemoteDisplayFrame?
+    private(set) var inputReady = false
+    private let client: DeviceHubClient
+    private let tunnel: CellUseTunnelController
+    private let configuration: TunnelConfiguration
+    private let displayName: String
+    private let useEmbeddedTunnel: @MainActor () -> Bool
+    private var startedTunnel = false
+    private var discovery: Task<Void, Never>?
+    private var events: Task<Void, Never>?
+    private var frames: Task<Void, Never>?
+    private var available: [DeviceSummary] = []
+    private var token = UUID()
+
+    init(client: DeviceHubClient, tunnel: CellUseTunnelController, configuration: TunnelConfiguration,
+         displayName: String, useEmbeddedTunnel: @escaping @MainActor () -> Bool) {
+        self.client = client; self.tunnel = tunnel
+        self.configuration = configuration; self.displayName = displayName
+        self.useEmbeddedTunnel = useEmbeddedTunnel
+    }
+
+    func startTunnel() async throws {
+        if useEmbeddedTunnel() {
+            do { try await tunnel.connect(configuration: configuration, displayName: displayName) }
+            catch is CancellationError { throw CancellationError() }
+            catch { throw PhoneSetupIssue.tunnel }
+            startedTunnel = true
+        }
+        let generation = token
+        discovery = Task { [weak self, client] in
+            for await devices in client.availability() {
+                guard !Task.isCancelled, let self, self.token == generation else { return }
+                self.available = devices
+            }
+        }
+    }
+
+    func savedDevices() async throws -> [PhonePairedDevice] {
+        do { return try await client.pairedDevices().map { PhonePairedDevice(id: $0.id.rawValue, name: $0.name) } }
+        catch { throw Self.issue(error) }
+    }
+
+    func pair(onCode: @escaping @MainActor (String) -> Void) async throws -> PhonePairedDevice {
+        // Pairing needs a visit to Settings; hold only the system-granted lease for it.
+        let lifetime = PairingLifetime()
+        let pairing = Task { @MainActor [client] () throws -> PhonePairedDevice in
+            do {
+                for try await event in client.pair(PairingRequest()) {
+                    try Task.checkCancellation()
+                    switch event {
+                    case .waitingForCodeEntry(let code): onCode(code.displayValue)
+                    case .paired(let device): return PhonePairedDevice(id: device.id.rawValue, name: device.name)
+                    default: break
+                    }
+                }
+                throw PhoneSetupIssue.pairing
+            } catch is CancellationError { throw CancellationError() }
+            catch { throw Self.issue(error) }
+        }
+        let lease = UIApplication.shared.beginBackgroundTask(withName: "Kairos pairing") {
+            pairing.cancel()
+            Task { @MainActor in lifetime.expired = true }
+        }
+        defer { if lease != .invalid { UIApplication.shared.endBackgroundTask(lease) } }
+        let device = try await withTaskCancellationHandler(operation: { try await pairing.value },
+                                                           onCancel: { pairing.cancel() })
+        try Task.checkCancellation()
+        guard !lifetime.expired, !pairing.isCancelled else { throw PhoneSetupIssue.pairing }
+        return device
+    }
+
+    func open(deviceID: String) async throws {
+        let generation = token
+        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+        while !available.contains(where: { $0.id.rawValue == deviceID && $0.reachability == .reachable }) {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw PhoneSetupIssue.unreachable }
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        let opened: DeviceSession
+        do { opened = try await client.connect(DeviceID(rawValue: deviceID)) }
+        catch { throw Self.issue(error) }
+        guard !Task.isCancelled, token == generation else { await opened.disconnect(); throw CancellationError() }
+        session = opened
+        let emit = onEvent
+        events = Task { [weak self] in
+            do {
+                for try await update in opened.events {
+                    guard !Task.isCancelled, let self, self.token == generation else { return }
+                    switch update.event {
+                    case .hidReadinessChanged(let readiness):
+                        self.inputReady = readiness == .ready
+                        emit?(.inputReady(self.inputReady))
+                    case .ended(let error):
+                        emit?(.ended(error.map { Self.issue($0) } ?? .connectionLost)); return
+                    default: break
+                    }
+                }
+                if !Task.isCancelled { emit?(.ended(.connectionLost)) }
+            } catch { if !Task.isCancelled { emit?(.ended(Self.issue(error))) } }
+        }
+        frames = Task { [weak self] in
+            for await frame in opened.frames {
+                guard !Task.isCancelled, let self, self.token == generation else { return }
+                guard frame.metadata.generation.rawValue == opened.id.rawValue else { continue }
+                let capturedAt = ProcessInfo.processInfo.systemUptime - Date().timeIntervalSince(frame.metadata.receivedAt)
+                self.latestFrame = frame
+                emit?(.frame(capturedAt: capturedAt, portrait: frame.image.height >= frame.image.width))
+            }
+            if !Task.isCancelled { emit?(.ended(.connectionLost)) }
+        }
+    }
+
+    func close() async {
+        token = UUID()
+        events?.cancel(); frames?.cancel(); discovery?.cancel()
+        events = nil; frames = nil; discovery = nil
+        available = []; inputReady = false; latestFrame = nil
+        let old = session; session = nil
+        if let old { await old.disconnect() }
+        if startedTunnel { tunnel.disconnect(); startedTunnel = false }
+    }
+
+    static func issue(_ error: Error) -> PhoneSetupIssue {
+        if let issue = error as? PhoneSetupIssue { return issue }
+        guard let failure = error as? DeviceHubError else { return .failed }
+        switch failure {
+        case .localNetworkDenied: return .localNetwork
+        case .needsPairing, .pairingTimedOut, .pairingRejected, .incorrectPairingCode,
+             .corruptPairingRecord, .peerAuthenticationFailed: return .pairing
+        case .developerModeDisabled: return .developerMode
+        case .deviceLocked: return .unlockPhone
+        case .deviceBusy: return .anotherSession
+        case .developerImageUnavailable, .developerImageIncompatible: return .prepareServices
+        case .unsupportedProtocolVersion: return .incompatibleRuntime
+        case .deviceOffline: return .unreachable
+        case .decoderFailed, .mediaStalled: return .screenUnavailable
+        case .connectionLost, .secureConnectionFailed: return .connectionLost
+        case .malformedDeviceAnnouncement: return .failed
+        }
+    }
+}
+
+@MainActor private final class PairingLifetime {
+    var expired = false
+}

@@ -1,0 +1,897 @@
+import AVFoundation
+import Combine
+import CoreGraphics
+import CoreMedia
+import Foundation
+import KairosBrain
+import KairosDriver
+import KairosLoop
+import KairosSpeech
+import KairosTunnel
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// The composition root and the real `KairosViewModelProtocol` behind the UI.
+///
+/// ```
+/// mic ─▶ KairosSpeechListener (voice-processing AEC) ─▶ partial / utterance / VAD ─▶ AgentLoop
+/// AgentLoop ─▶ ActionModel ─┬─ LiveBrainActionModel(ChatGPT Skydive | Qwen-Omni | Gemini Live)
+///                           └─ LocalQwenVLBrain (Mac mini, OpenAI-compatible)
+/// ChatGPT Skydive ─▶ SkydiveWebRTCTransport (mic + screen tracks, DataChannel 0) ─▶ ChatGPTAccount SDP
+/// AgentLoop ─▶ PhoneControl = DriverPhoneControl ─▶ DeviceHubPhoneConnection (pairing, frames, HID)
+/// AgentLoop.statuses ─▶ sessionPhase ─▶ Home orb / drawer / Live Activity (3 s countdown)
+/// brain usage ─▶ cost ledger + KairosDiagnosticsLogger (JSONL) + Gemini $100 quota bar
+/// replies ─▶ native audio (same engine as the mic) | KairosTTSRouter (on-device / Fish Audio)
+/// mic PCM + AI PCM (bypass mix) + phone frames ─▶ AutoScreenRecorder ─▶ Photos
+/// ```
+///
+/// The loop has no keyword list and no step, time or cost cutoff; everything the user says goes to
+/// the model, and the only brake is the cancellable countdown before a risky action.
+@MainActor
+final class KairosAppCoordinator: KairosViewModelProtocol {
+    // MARK: Published UI state
+
+    @Published private(set) var sessionPhase: KairosSessionPhase = .idle
+    @Published private(set) var isConnected = false
+    @Published private(set) var isMuted = false
+    @Published private(set) var audioInputMode: KairosAudioInputMode = .continuous
+    @Published private(set) var audioLevel: Float = 0
+    @Published private(set) var transientHint: String?
+    @Published private(set) var brains: [KairosBrainOption] = KairosBrainOption.defaultCatalog
+    @Published private(set) var selectedBrainID: KairosBrainID = .chatgptSkydive
+    @Published private(set) var tunnelMode: KairosTunnelMode = .autoCompatibleProxy
+    @Published private(set) var voiceEngine: KairosVoiceEngine = .native
+    @Published private(set) var localTTSSpeechRate: Double = 1.15
+    @Published private(set) var fishAudioSentenceBuffering = true
+    @Published private(set) var isAutoScreenRecordingEnabled = false
+    @Published private(set) var isCurrentlyRecordingScreen = false
+    @Published private(set) var todayTotalCostUSD: Double = 0
+    @Published private(set) var sessionTotalCostUSD: Double = 0
+    @Published private(set) var recentCostEntries: [KairosCostLedgerEntry] = []
+    @Published private(set) var apiKeySlots: [KairosAPIKeySlot] = []
+    @Published private(set) var chatGPTAccount: KairosChatGPTAccountState = .signedOut
+    @Published private(set) var phoneLink: KairosPhoneLinkStatus = .idle
+
+    let externalProxyRuleSnippet = """
+    # Kairos loopback: let the on-device developer service bypass your proxy
+    IP-CIDR,10.7.0.1/32,DIRECT,no-resolve
+    # Realtime brains that need an overseas route
+    DOMAIN-SUFFIX,openai.com,PROXY
+    DOMAIN-SUFFIX,generativelanguage.googleapis.com,PROXY
+    # Domestic brains go direct
+    DOMAIN-SUFFIX,aliyuncs.com,DIRECT
+    """
+
+    // MARK: Collaborators
+
+    /// The developer-services driver. Defaults to the DeviceHub connection once it exists; until the
+    /// phone is paired and connected, every phone step reports why instead of pretending to act.
+    var phoneDriver: (any PhoneControlDriver)?
+
+    private let account = ChatGPTAccount()
+    private var loginTask: Task<Void, Never>?
+    private var deviceHub: DeviceHubPhoneConnection?
+    private weak var skydiveTransport: SkydiveWebRTCTransport?
+    private var screenPump: Task<Void, Never>?
+
+    private let secrets = KeychainSecretStore()
+    private let loopback: KairosLoopbackManager
+    private lazy var phone = DriverPhoneControl { [weak self] in self?.phoneDriver }
+    private let diagnostics = KairosDiagnosticsLogger()
+    private var diagnosticRecords: [DiagnosticsTurnRecord] = []
+    private let geminiLedger = GeminiQuotaLedger()
+    private let tts: KairosTTSRouter
+    private let audioSession = KairosAudioSessionManager()
+    private let recorder = AutoScreenRecorder()
+    private let renderer = SkydiveRenderer(width: 886, height: 1920)
+    private let listener = KairosSpeechListener()
+    private let island = KairosLiveActivityController()
+    private var mixer = PCMBypassMixer(targetRate: 48_000)
+
+    private var loop: AgentLoop?
+    private var liveModel: LiveBrainActionModel?
+    private var pumps: [Task<Void, Never>] = []
+    private var observers: [NSObjectProtocol] = []
+    private var hintTask: Task<Void, Never>?
+    private var sessionActive = false
+    private let sessionID = UUID().uuidString
+    private var turn = 0
+    private var turnCostCNY = 0.0
+    private var turnTokens = ModalityTokens()
+    private var lastHeard = ""
+    private var lastSpoken = ""
+    private var recordingStartedAt: Date?
+    private var recordingStarting = false
+    private let defaults: UserDefaults
+
+    private static let usdPerCNY = 1 / 7.25
+
+    // MARK: Init
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let tunnel = CellUseTunnelController(providerBundleIdentifier: "io.haipro.kairos.tunnel")
+        loopback = KairosLoopbackManager(tunnel: tunnel)
+        tts = KairosTTSRouter(mode: .nativeRealtimeAudio, secretProvider: secrets)
+        restoreSettings()
+        refreshKeySlots()
+        account.onChange = { [weak self] in self?.refreshAccount() }
+        refreshAccount()
+        #if targetEnvironment(simulator)
+        phoneLink = KairosPhoneLinkStatus(stage: .unavailable,
+                                          detail: "模拟器没有开发者服务与 VPN：请在真机上配对并连接这台 iPhone")
+        #endif
+        wireListener()
+        observeIslandButtons()
+        Task { await refreshQuota() }
+    }
+
+    // MARK: Primary actions
+
+    func toggleSession() {
+        if sessionPhase.isRunning { pauseSession() } else { Task { await startSession() } }
+    }
+
+    func stopSession() {
+        let wasActive = sessionActive || sessionPhase != .idle
+        sessionActive = false
+        listener.stop()
+        let loop = loop, live = liveModel
+        self.loop = nil
+        liveModel = nil
+        pumps.forEach { $0.cancel() }
+        pumps.removeAll()
+        screenPump?.cancel()
+        screenPump = nil
+        Task {
+            await loop?.stop()
+            await live?.shutdown()
+            await tts.stop()
+        }
+        loopback.deactivate()
+        try? audioSessionDeactivate()
+        finishRecording()
+        island.end(KairosLiveActivityController.contentState(for: .idle, brainName: selectedBrain.displayName, heard: ""))
+        sessionPhase = .idle
+        audioLevel = 0
+        if wasActive { hint("会话已结束") }
+    }
+
+    func cancelPendingConfirmation() {
+        guard sessionPhase.isConfirming else { return }
+        Task { await loop?.cancelPendingConfirmation() }
+        hint("已取消高危操作")
+    }
+
+    func toggleMute() {
+        isMuted.toggle()
+        skydiveTransport?.setMicrophoneEnabled(!isMuted)
+        if isMuted { audioLevel = 0 }
+        hint(isMuted ? "麦克风已静音" : "麦克风已恢复")
+    }
+
+    func cycleAudioInputMode() {
+        audioInputMode = audioInputMode == .continuous ? .pushToTalk : .continuous
+        hint("已切至\(audioInputMode.title)")
+    }
+
+    /// True when the active brain captures the microphone directly via WebRTC (`RTCAudioSession`),
+    /// so Kairos must NOT run its standalone `AVAudioEngine` / `SFSpeechRecognizer` pipeline at the same time.
+    private var usesExternalWebRTCMic: Bool { selectedBrainID == .chatgptSkydive }
+
+    // MARK: Drawer actions
+
+    func selectBrain(_ brainID: KairosBrainID) {
+        guard brainID != selectedBrainID else { return }
+        let wasWebRTC = usesExternalWebRTCMic
+        selectedBrainID = brainID
+        defaults.set(brainID.rawValue, forKey: Keys.brain)
+        let nowWebRTC = usesExternalWebRTCMic
+        // Switching to a WebRTC brain must release the standalone mic/ASR pipeline first.
+        if nowWebRTC {
+            listener.stop()
+            audioLevel = 0
+        }
+        // The next turn talks to the new brain; the running conversation is not dropped.
+        let live = liveModel
+        liveModel = nil
+        let old = loop
+        loop = nil
+        pumps.forEach { $0.cancel() }
+        pumps.removeAll()
+        if sessionActive {
+            Task { [weak self] in
+                await old?.stop()
+                await live?.shutdown()
+                guard let self, self.sessionActive, self.selectedBrainID == brainID else { return }
+                self.buildLoop()
+                if nowWebRTC {
+                    await self.connectWebRTCBrainIfNeeded()
+                } else if wasWebRTC || !self.listener.isRunning {
+                    do {
+                        try await self.listener.start()
+                        self.mixer = PCMBypassMixer(targetRate: self.listener.sampleRate)
+                    } catch {
+                        self.setPhase(.error(message: error.localizedDescription))
+                    }
+                }
+            }
+        } else if old != nil || live != nil {
+            Task { await old?.stop(); await live?.shutdown() }
+        }
+        hint("已切换 · \(selectedBrain.displayName)")
+    }
+
+    func setTunnelMode(_ mode: KairosTunnelMode) {
+        tunnelMode = mode
+        defaults.set(mode.rawValue, forKey: Keys.tunnel)
+        if sessionActive { Task { await prepareLoopback() } }
+    }
+
+    func copyExternalProxyRules() {
+        #if canImport(UIKit)
+        UIPasteboard.general.string = externalProxyRuleSnippet
+        #endif
+        hint("已复制代理规则")
+    }
+
+    func setVoiceEngine(_ engine: KairosVoiceEngine) {
+        voiceEngine = engine
+        defaults.set(engine.rawValue, forKey: Keys.voice)
+        Task { await applyTTSMode() }
+    }
+
+    func setLocalTTSSpeechRate(_ rate: Double) {
+        localTTSSpeechRate = min(max(rate, 0.75), 1.5)
+        defaults.set(localTTSSpeechRate, forKey: Keys.rate)
+        Task { await applyTTSMode() }
+    }
+
+    func setFishAudioSentenceBuffering(_ enabled: Bool) {
+        fishAudioSentenceBuffering = enabled
+        defaults.set(enabled, forKey: Keys.buffering)
+        Task { await applyTTSMode() }
+    }
+
+    func setAutoScreenRecording(_ enabled: Bool) {
+        isAutoScreenRecordingEnabled = enabled
+        defaults.set(enabled, forKey: Keys.record)
+        if !enabled { finishRecording() }
+        hint(enabled ? "开启后，下一次操作手机时自动录屏" : "已关闭自动录屏")
+    }
+
+    func exportCostLedgerJSONL() -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let lines = diagnosticRecords.compactMap { try? encoder.encode($0) }.compactMap { String(data: $0, encoding: .utf8) }
+        if !lines.isEmpty { return lines.joined(separator: "\n") }
+        encoder.dateEncodingStrategy = .iso8601
+        return recentCostEntries.compactMap { try? encoder.encode($0) }.compactMap { String(data: $0, encoding: .utf8) }
+            .joined(separator: "\n")
+    }
+
+    func saveAPIKey(_ rawKey: String, for slotID: String) {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            try secrets.save(trimmed, forSlot: slotID)
+            refreshKeySlots()
+            hint("已写入 Keychain")
+            if slotID == "fish_audio" { Task { await applyTTSMode() } }
+        } catch {
+            hint(error.localizedDescription)
+        }
+    }
+
+    func deleteAPIKey(for slotID: String) {
+        do {
+            try secrets.delete(slot: slotID)
+            refreshKeySlots()
+            hint("已从 Keychain 移除")
+        } catch {
+            hint(error.localizedDescription)
+        }
+    }
+
+    // MARK: ChatGPT account
+
+    func signInChatGPT(usingDeviceCode: Bool) {
+        guard loginTask == nil else { return }
+        loginTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                if usingDeviceCode { try await self.account.loginWithDeviceCode() }
+                else { try await self.account.loginWithBrowser() }
+                if self.account.signedIn { self.hint("ChatGPT 已登录") }
+            } catch is CancellationError {
+            } catch {
+                self.hint(error.localizedDescription)
+            }
+            self.loginTask = nil
+            self.refreshAccount()
+        }
+    }
+
+    func cancelChatGPTSignIn() {
+        loginTask?.cancel()
+        loginTask = nil
+        refreshAccount()
+    }
+
+    func signOutChatGPT() {
+        do {
+            try account.logout()
+            hint("已退出 ChatGPT")
+        } catch {
+            hint(error.localizedDescription)
+        }
+        if selectedBrainID == .chatgptSkydive, sessionActive { selectBrainAgain() }
+    }
+
+    private func refreshAccount() {
+        chatGPTAccount = switch account.phase {
+        case .signedOut: .signedOut
+        case .signedIn: .signedIn
+        case .awaitingBrowser(let url): .awaitingBrowser(url)
+        case .awaitingDeviceCode(let code): .awaitingDeviceCode(code)
+        }
+    }
+
+    /// Rebuilds the current brain (e.g. after sign-out) without ending the conversation.
+    private func selectBrainAgain() {
+        let live = liveModel
+        liveModel = nil
+        guard let old = loop else { return }
+        loop = nil
+        pumps.forEach { $0.cancel() }
+        pumps.removeAll()
+        Task { await old.stop(); await live?.shutdown() }
+        buildLoop()
+    }
+
+    // MARK: Real-device link (DeviceHub)
+
+    func pairPhone() {
+        guard let hub = makeDeviceHub() else { return }
+        hub.pair()
+    }
+
+    func connectPhone() {
+        guard let hub = makeDeviceHub() else { return }
+        Task { try? await hub.connect(deviceID: nil) }
+    }
+
+    func disconnectPhone() {
+        guard let hub = deviceHub else { return }
+        Task { await hub.disconnect() }
+    }
+
+    private func makeDeviceHub() -> DeviceHubPhoneConnection? {
+        if let deviceHub { return deviceHub }
+        #if targetEnvironment(simulator)
+        hint("模拟器不支持连接开发者服务")
+        return nil
+        #else
+        do {
+            let hub = try DeviceHubPhoneConnection { [weak self] in self?.tunnelMode != .externalProxyRules }
+            hub.onStateChange = { [weak self] state in self?.apply(phoneState: state) }
+            deviceHub = hub
+            if phoneDriver == nil { phoneDriver = hub }
+            return hub
+        } catch {
+            phoneLink = KairosPhoneLinkStatus(stage: .needsAction, detail: "设备服务初始化失败：\(error.localizedDescription)")
+            return nil
+        }
+        #endif
+    }
+
+    private func apply(phoneState state: PhoneConnectionState) {
+        switch state {
+        case .idle:
+            phoneLink = .idle
+        case .startingTunnel:
+            phoneLink = KairosPhoneLinkStatus(stage: .connecting, detail: "正在启动本机回环隧道（首次需允许添加 VPN 配置）")
+        case .connecting, .checkingReadiness:
+            phoneLink = KairosPhoneLinkStatus(stage: .connecting, detail: "正在连接这台 iPhone 的开发者服务…")
+        case .pairingRequired:
+            phoneLink = KairosPhoneLinkStatus(stage: .pairingRequired,
+                                              detail: "首次使用需要配对：点「配对这台 iPhone」，再到 设置 ▸ 隐私与安全性 ▸ 开发者模式 中选择 Kairos 并输入 6 位配对码")
+        case .pairing(let code):
+            phoneLink = KairosPhoneLinkStatus(stage: .pairing,
+                                              detail: "打开 设置 ▸ 隐私与安全性 ▸ 开发者模式，选择 Kairos，输入下面的配对码后尽快返回",
+                                              pairingCode: code.map(Self.groupedCode))
+        case .chooseDevice(let devices):
+            // Kairos drives the phone it runs on; with several saved pairings take the first.
+            phoneLink = KairosPhoneLinkStatus(stage: .connecting, detail: "正在选择已配对的设备…")
+            if let first = devices.first, let hub = deviceHub { Task { try? await hub.connect(deviceID: first.id) } }
+        case .ready:
+            phoneLink = KairosPhoneLinkStatus(stage: .ready, detail: "开发者服务已就绪：Kairos 可以截屏并操控这台 iPhone")
+            isConnected = true
+        case .needsAction(let issue):
+            phoneLink = KairosPhoneLinkStatus(stage: .needsAction, detail: Self.message(for: issue))
+            isConnected = false
+        case .stopping:
+            phoneLink = KairosPhoneLinkStatus(stage: .stopping, detail: "正在断开…")
+            isConnected = false
+        }
+    }
+
+    /// "123456" -> "123 456" for reading aloud / typing in Settings.
+    static func groupedCode(_ code: String) -> String {
+        let digits = code.filter(\.isNumber)
+        guard digits.count == 6 else { return code }
+        return "\(digits.prefix(3)) \(digits.suffix(3))"
+    }
+
+    static func message(for issue: PhoneSetupIssue) -> String {
+        switch issue {
+        case .tunnel: "请允许 Kairos 的 VPN 配置后重试"
+        case .pairing: "请重新配对：设置 ▸ 隐私与安全性 ▸ 开发者模式"
+        case .developerMode: "请在 设置 ▸ 隐私与安全性 中开启开发者模式并按提示重启"
+        case .unlockPhone: "请解锁 iPhone 后重试"
+        case .prepareServices: "这台 iPhone 的开发者服务尚未准备好，请先用电脑上的 Xcode 准备一次"
+        case .localNetwork: "请在 设置 ▸ Kairos 中允许本地网络"
+        case .unreachable: "设备不可达：保持屏幕常亮、Wi-Fi 开启，并重新连接回环隧道"
+        case .anotherSession: "另一个设备控制会话正在占用，请关闭后重试"
+        case .incompatibleRuntime: "当前运行时与这台 iPhone 的 iOS 版本不兼容"
+        case .screenUnavailable: "暂时拿不到最新截图，请唤醒屏幕后重连"
+        case .inputUnavailable: "已连上屏幕，但触控尚未就绪，请重新连接"
+        case .portraitRequired: "请保持竖屏"
+        case .connectionLost: "会话已断开，请重新连接"
+        case .invalidSelection: "请从已配对的设备中选择"
+        case .failed: "连接失败，请重试"
+        }
+    }
+
+    /// Live DeviceHub frames go straight to the Skydive screen track (~7 fps, unchanged frames skipped).
+    private func startScreenPump(into transport: SkydiveWebRTCTransport) {
+        screenPump?.cancel()
+        screenPump = Task { [weak self, weak transport] in
+            var last = Date.distantPast
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(150))
+                guard let self, let transport, transport.isChannelOpen,
+                      let frame = self.deviceHub?.latestImage, frame.receivedAt > last else { continue }
+                last = frame.receivedAt
+                await transport.pushScreen(frame.image, at: frame.receivedAt)
+            }
+        }
+    }
+
+    // MARK: Session lifecycle
+
+    private func startSession() async {
+        guard !sessionActive else { return }
+        sessionActive = true
+        sessionTotalCostUSD = 0
+        sessionPhase = .listening
+        island.start(KairosLiveActivityController.contentState(for: .listening, brainName: selectedBrain.displayName, heard: ""))
+        do { try await audioSession.activateVoiceChatAEC() } catch { /* the engine still runs on the default route */ }
+        await applyTTSMode()
+        await prepareLoopback()
+        if loop == nil { buildLoop() }
+        if usesExternalWebRTCMic {
+            // Mutually exclusive with SFSpeechRecognizer: WebRTC owns the mic in ChatGPT Skydive mode.
+            listener.stop()
+            audioLevel = 0
+            guard await AVAudioApplication.requestRecordPermission() else {
+                sessionActive = false
+                setPhase(.error(message: KairosSpeechListener.Failure.microphoneDenied.localizedDescription))
+                return
+            }
+            skydiveTransport?.setMicrophoneEnabled(!isMuted)
+            await connectWebRTCBrainIfNeeded()
+            if sessionActive { hint("会话已启动") }
+        } else {
+            do {
+                try await listener.start()
+                mixer = PCMBypassMixer(targetRate: listener.sampleRate)
+                hint("会话已启动")
+            } catch {
+                sessionActive = false
+                setPhase(.error(message: error.localizedDescription))
+            }
+        }
+    }
+
+    private func connectWebRTCBrainIfNeeded() async {
+        guard usesExternalWebRTCMic, let liveModel else { return }
+        let size = deviceHub?.currentScreenSize ?? PhoneScreenSize(width: 720, height: 1560)
+        do {
+            try await liveModel.connectIfNeeded(viewportWidth: size.width, viewportHeight: size.height)
+            skydiveTransport?.setMicrophoneEnabled(!isMuted)
+        } catch {
+            if sessionActive { hint(error.localizedDescription) }
+        }
+    }
+
+    private func pauseSession() {
+        sessionActive = false
+        listener.stop()
+        skydiveTransport?.setMicrophoneEnabled(false)
+        Task { await loop?.stop(); await tts.stop() }
+        listener.stopPlayback()
+        finishRecording()
+        audioLevel = 0
+        setPhase(.paused)
+        hint("已暂停")
+    }
+
+    private func buildLoop() {
+        let model = makeModel(for: selectedBrainID)
+        let loop = AgentLoop(phone: phone, model: model)
+        self.loop = loop
+        pumps.append(Task { [weak self] in
+            for await status in loop.statuses { self?.apply(status) }
+        })
+        pumps.append(Task { [weak self] in
+            for await metrics in loop.metrics { await self?.record(metrics) }
+        })
+    }
+
+    private func makeModel(for id: KairosBrainID) -> any ActionModel {
+        screenPump?.cancel()
+        screenPump = nil
+        skydiveTransport = nil
+        let side: @Sendable (LiveBrainSideEvent) -> Void = { [weak self] event in
+            Task { @MainActor in self?.handle(event) }
+        }
+        let brain: any LiveBrainProtocol
+        switch id {
+        case .macMiniLocal:
+            liveModel = nil
+            return LocalQwenVLBrain(config: LocalQwenVLConfig(endpointURL: localEndpoint), secretProvider: secrets)
+        case .chatgptSkydive:
+            let transport = SkydiveWebRTCTransport(account: account)
+            transport.setMicrophoneEnabled(!isMuted)
+            skydiveTransport = transport
+            startScreenPump(into: transport)
+            brain = ChatGPTSkydiveBrain(transport: transport,
+                                        secretProvider: ChatGPTSecretProvider(vault: ChatGPTSessionVault(), fallback: secrets))
+        case .aliyunQwenOmni:
+            brain = QwenOmniRealtimeBrain(secretProvider: secrets)
+        case .geminiLiveDuplex:
+            brain = GeminiLiveDuplexBrain(quotaLedger: geminiLedger, secretProvider: secrets)
+        }
+        let model = LiveBrainActionModel(brain: brain, sideEvents: side)
+        liveModel = model
+        return model
+    }
+
+    /// Mac mini endpoint, configured per device (never a private address in source).
+    private var localEndpoint: URL {
+        defaults.string(forKey: Keys.localEndpoint).flatMap(URL.init(string:)) ?? LocalQwenVLConfig().endpointURL
+    }
+
+    private func prepareLoopback() async {
+        loopback.mode = switch tunnelMode {
+        case .autoCompatibleProxy: .auto
+        case .externalProxyRules: .externalProxyRoute
+        case .builtinTunnel: .embeddedTunnel
+        }
+        let egress: ModelEgress = switch selectedBrainID {
+        case .chatgptSkydive, .geminiLiveDuplex: .needsProxy
+        case .aliyunQwenOmni, .macMiniLocal: .domesticDirect
+        }
+        do {
+            let decision = try await loopback.activate(for: egress)
+            switch decision.outcome {
+            case .ready:
+                isConnected = decision.serviceReachable
+                if !decision.serviceReachable { hint("回环已就绪，等待设备服务") }
+            case .unavailable(let reason):
+                isConnected = false
+                hint(reason.errorDescription ?? reason.rawValue)
+            }
+        } catch {
+            isConnected = false
+            hint(error.localizedDescription)
+        }
+    }
+
+    // MARK: Listener wiring
+
+    private func wireListener() {
+        listener.isSuppressed = { [weak self] in
+            guard let self else { return true }
+            return self.isMuted || self.tapSuppressedUntil > Date()
+        }
+        listener.onLevel = { [weak self] level in self?.audioLevel = level }
+        listener.onVoiceActivity = { [weak self] in
+            guard let self, let loop = self.loop else { return }
+            Task { await loop.notifyVoiceActivityStarted() }
+            // Barge-in: the user talking over Kairos stops Kairos talking.
+            self.listener.stopPlayback()
+            Task { await self.tts.stop() }
+        }
+        listener.onPartial = { [weak self] text in
+            guard let self, let loop = self.loop else { return }
+            self.lastHeard = text
+            Task { await loop.handle(partial: text) }
+        }
+        listener.onUtterance = { [weak self] text in
+            guard let self, let loop = self.loop else { return }
+            self.lastHeard = text
+            Task { await loop.handle(utterance: text) }
+            if self.audioInputMode == .pushToTalk { self.pauseSession() }
+        }
+        listener.onPCM = { [weak self] buffer in
+            Task { @MainActor in self?.recordAudio(buffer) }
+        }
+        phone.onTouch = { [weak self] in
+            // 300 ms after a simulated tap the mic ignores the taptic click.
+            self?.tapSuppressedUntil = Date().addingTimeInterval(0.3)
+            Task { await self?.audioSession.notifyScreenTap() }
+        }
+        phone.onFrame = { [weak self] image, time in self?.recordFrame(image, at: time) }
+    }
+
+    private var tapSuppressedUntil = Date.distantPast
+
+    // MARK: Loop status -> UI + island + voice
+
+    private func apply(_ status: AgentStatus) {
+        guard sessionActive else { return }
+        let detail = status.detail
+        switch status.phase {
+        case .listening:
+            setPhase(.listening)
+        case .thinking:
+            setPhase(.thinking)
+        case .acting:
+            setPhase(.acting(summary: Self.localized(status.label)))
+            if status.label == "Answering" { speakReply(detail) }
+        case .confirming:
+            setPhase(.confirming(actionSummary: detail.isEmpty ? "高危操作" : detail,
+                                 countdown: Int((status.countdown ?? 0).rounded(.up))))
+        case .done:
+            let label = Self.localized(status.label)
+            setPhase(.acting(summary: detail.isEmpty ? label : "\(label) · \(detail)"))
+            if status.label == "Done" { speakReply(detail) }
+        case .error:
+            setPhase(.error(message: detail.isEmpty ? Self.localized(status.label) : detail))
+        }
+    }
+
+    private func setPhase(_ phase: KairosSessionPhase) {
+        withAnimation(KairosMotion.calmTransition) { sessionPhase = phase }
+        let heard: String = if case .confirming = phase { "" } else { lastHeard }
+        island.update(KairosLiveActivityController.contentState(for: phase, brainName: selectedBrain.displayName, heard: heard))
+    }
+
+    /// Native voice is spoken by the realtime brain itself; on-device / Fish Audio speak the text.
+    /// The local VLM has no voice, so "native" falls back to on-device speech for it.
+    private func speakReply(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != lastSpoken else { return }
+        lastSpoken = trimmed
+        let needsTTS = voiceEngine != .native || liveModel == nil
+        guard needsTTS else { return }
+        Task {
+            if voiceEngine == .native { await tts.setMode(.onDeviceTTS(rate: .fast)) }
+            await tts.speak(trimmed)
+            if voiceEngine == .native { await applyTTSMode() }
+        }
+    }
+
+    private func applyTTSMode() async {
+        let rate = Self.speechRate(localTTSSpeechRate)
+        let mode: KairosTTSMode = switch voiceEngine {
+        case .native: .nativeRealtimeAudio
+        case .localTTS: .onDeviceTTS(rate: rate)
+        case .fishAudio: .fishAudio(config: FishAudioConfig(fullSentenceBuffering: fishAudioSentenceBuffering), fallbackRate: rate)
+        }
+        await tts.setMode(mode)
+    }
+
+    /// The slider is continuous; the on-device engine has three tuned speeds.
+    static func speechRate(_ value: Double) -> OnDeviceSpeechRate {
+        OnDeviceSpeechRate.allCases.min { abs($0.rawValue - value) < abs($1.rawValue - value) } ?? .fast
+    }
+
+    // MARK: Brain side events -> ledger / audio
+
+    private func handle(_ event: LiveBrainSideEvent) {
+        switch event {
+        case .usage(let tokens, let costCNY):
+            turnCostCNY += costCNY
+            turnTokens.textInput += tokens.textInput
+            turnTokens.textOutput += tokens.textOutput
+            turnTokens.imageInput += tokens.imageInput
+            turnTokens.audioInput += tokens.audioInput
+            turnTokens.audioOutput += tokens.audioOutput
+            addCost(costCNY * Self.usdPerCNY, tokens: tokens, audioSeconds: 0)
+            if selectedBrainID == .geminiLiveDuplex { Task { await refreshQuota() } }
+        case .audio(let pcm, let rate):
+            guard voiceEngine == .native, sessionActive, !isMuted else { return }
+            listener.play(pcm16: pcm, sampleRate: rate)
+            if isCurrentlyRecordingScreen { mixer.pushAI(pcm16: pcm, sampleRate: Double(rate)) }
+        case .text:
+            break
+        case .unsolicitedAction:
+            if sessionActive, usesExternalWebRTCMic, let loop {
+                Task { await loop.handle(utterance: "语音指令") }
+            }
+        case .disconnected(let reason):
+            if sessionActive { hint("大脑连接断开：\(reason)") }
+        case .error(let message):
+            if sessionActive { hint(message) }
+        }
+    }
+
+    private func addCost(_ usd: Double, tokens: ModalityTokens, audioSeconds: Double) {
+        guard usd > 0 || tokens.totalTokens > 0 else { return }
+        sessionTotalCostUSD += usd
+        todayTotalCostUSD += usd
+        defaults.set(todayTotalCostUSD, forKey: Keys.todayCost(Self.dayStamp()))
+        let entry = KairosCostLedgerEntry(brainID: selectedBrainID, brainName: selectedBrain.displayName,
+                                          inputTokens: tokens.textInput + tokens.imageInput + tokens.audioInput,
+                                          outputTokens: tokens.textOutput + tokens.audioOutput,
+                                          audioSeconds: audioSeconds, costUSD: usd)
+        recentCostEntries.insert(entry, at: 0)
+        if recentCostEntries.count > 50 { recentCostEntries.removeLast() }
+    }
+
+    private func record(_ metrics: TaskMetrics) async {
+        turn += 1
+        let timing = metrics.modelTimings.first
+        let record = DiagnosticsTurnRecord(
+            sessionID: sessionID, brain: Self.providerID(selectedBrainID), turn: turn,
+            latencyMs: LatencyMetrics(capture: 0, ttft: timing?.firstTokenMs ?? 0,
+                                      exec: (metrics.firstActionPerformedAfter ?? 0) * 1000),
+            tokens: turnTokens, contextFramesKept: metrics.modelCalls,
+            costCNYEst: turnCostCNY, actions: ["\(metrics.actions) actions", "\(metrics.modelCalls) model calls"])
+        diagnosticRecords.append(record)
+        await diagnostics.record(record)
+        turnCostCNY = 0
+        turnTokens = ModalityTokens()
+    }
+
+    private func refreshQuota() async {
+        let snapshot = await geminiLedger.snapshot()
+        brains = KairosBrainOption.defaultCatalog.map { option in
+            guard option.id == .geminiLiveDuplex else { return option }
+            return KairosBrainOption(id: option.id, displayName: option.displayName, shortSubtitle: option.shortSubtitle,
+                                     badge: option.badge, isDefaultRecommended: option.isDefaultRecommended,
+                                     quota: KairosBrainQuota(remainingUSD: max(0, snapshot.remainingUSD), totalUSD: snapshot.initialCreditUSD),
+                                     isLocalFree: option.isLocalFree)
+        }
+    }
+
+    static func providerID(_ id: KairosBrainID) -> BrainProviderID {
+        switch id {
+        case .chatgptSkydive: .chatgptSkydive
+        case .aliyunQwenOmni: .qwenOmniRealtime
+        case .geminiLiveDuplex: .geminiLiveDuplex
+        case .macMiniLocal: .localQwenVL
+        }
+    }
+
+    // MARK: Screen recording (bypass mix)
+
+    private func recordFrame(_ image: CGImage, at time: Date) {
+        guard isAutoScreenRecordingEnabled, sessionActive else { return }
+        let renderer = renderer, recorder = recorder
+        let sampleRate = listener.sampleRate
+        let starting = recordingStartedAt == nil && !recordingStarting
+        if starting { recordingStarting = true }
+        Task {
+            guard let prepared = await renderer.prepare(image, time: time, compareWith: nil) else { return }
+            if starting {
+                do {
+                    try await recorder.startRecording(videoWidth: prepared.width, videoHeight: prepared.height,
+                                                      audioSampleRate: sampleRate)
+                    recordingStartedAt = time
+                    isCurrentlyRecordingScreen = true
+                } catch {
+                    hint(error.localizedDescription)
+                }
+                recordingStarting = false
+            }
+            guard let start = recordingStartedAt else { return }
+            let pts = CMTime(seconds: time.timeIntervalSince(start), preferredTimescale: 600)
+            _ = await recorder.appendVideoFrame(prepared.buffer, presentationTime: pts)
+        }
+    }
+
+    private func recordAudio(_ buffer: RecordedPCMBuffer) {
+        guard let start = recordingStartedAt else { return }
+        let mixed = mixer.mix(mic: buffer.pcm16Data)
+        let pts = CMTime(seconds: Date().timeIntervalSince(start), preferredTimescale: 48_000)
+        let out = RecordedPCMBuffer(pcm16Data: mixed, sampleRate: buffer.sampleRate, presentationTime: pts)
+        Task { _ = await recorder.appendAudioPCM(out) }
+    }
+
+    private func finishRecording() {
+        guard recordingStartedAt != nil else { return }
+        recordingStartedAt = nil
+        isCurrentlyRecordingScreen = false
+        mixer.reset()
+        Task {
+            do {
+                _ = try await recorder.stopRecording(saveToPhotos: true)
+                hint("录屏已存入相册")
+            } catch {
+                hint(error.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: Live Activity buttons
+
+    private func observeIslandButtons() {
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: .kairosStopRequested, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.stopSession() }
+        })
+        observers.append(center.addObserver(forName: .kairosCancelRequested, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.cancelPendingConfirmation() }
+        })
+    }
+
+    // MARK: Settings, keys, hints
+
+    private enum Keys {
+        static let brain = "kairos.brain"
+        static let tunnel = "kairos.tunnelMode"
+        static let voice = "kairos.voiceEngine"
+        static let rate = "kairos.ttsRate"
+        static let buffering = "kairos.fishBuffering"
+        static let record = "kairos.autoRecord"
+        static let localEndpoint = "kairos.localQwen.endpoint"
+        static func todayCost(_ day: String) -> String { "kairos.cost.\(day)" }
+    }
+
+    private static func dayStamp(_ date: Date = Date()) -> String {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: date)
+    }
+
+    private func restoreSettings() {
+        if let raw = defaults.string(forKey: Keys.brain), let id = KairosBrainID(rawValue: raw) { selectedBrainID = id }
+        if let raw = defaults.string(forKey: Keys.tunnel), let mode = KairosTunnelMode(rawValue: raw) { tunnelMode = mode }
+        if let raw = defaults.string(forKey: Keys.voice), let engine = KairosVoiceEngine(rawValue: raw) { voiceEngine = engine }
+        if defaults.object(forKey: Keys.rate) != nil { localTTSSpeechRate = defaults.double(forKey: Keys.rate) }
+        if defaults.object(forKey: Keys.buffering) != nil { fishAudioSentenceBuffering = defaults.bool(forKey: Keys.buffering) }
+        isAutoScreenRecordingEnabled = defaults.bool(forKey: Keys.record)
+        todayTotalCostUSD = defaults.double(forKey: Keys.todayCost(Self.dayStamp()))
+    }
+
+    private func refreshKeySlots() {
+        apiKeySlots = KeychainSecretStore.slots.map { slot in
+            let value = secrets.value(forSlot: slot.id)
+            return KairosAPIKeySlot(id: slot.id, providerName: slot.providerName, placeholder: slot.placeholder,
+                                    isConfigured: value != nil, maskedPreview: value.map(KeychainSecretStore.mask))
+        }
+    }
+
+    private func audioSessionDeactivate() throws {
+        Task { try? await audioSession.deactivate() }
+    }
+
+    private func hint(_ text: String) {
+        hintTask?.cancel()
+        withAnimation(KairosMotion.calmTransition) { transientHint = text }
+        hintTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            withAnimation(KairosMotion.calmTransition) { self?.transientHint = nil }
+        }
+    }
+
+    static func localized(_ label: String) -> String {
+        let table = [
+            "Listening": "聆听中", "Thinking": "思考中", "Tapping": "点击中", "Typing": "输入中",
+            "Entering": "确认输入", "Scrolling": "滑动中", "Going Home": "回到主屏幕", "Waiting": "等待中",
+            "Confirming": "确认中", "Answering": "回答中", "Done": "已完成", "Stopped": "已停止",
+            "Cancelled": "已取消", "Model Error": "模型出错", "Phone Error": "设备出错",
+        ]
+        if let hit = table[label] { return hit }
+        if label.hasPrefix("Opening ") { return "正在打开 \(label.dropFirst("Opening ".count))" }
+        return label
+    }
+}
