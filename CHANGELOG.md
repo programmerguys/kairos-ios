@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.4] - 2026-12-19
+
+### Fixed
+- **Eliminated silent "Listening" stalls in ChatGPT Skydive**: `KairosAppCoordinator` no longer sets `.listening` before WebRTC handshake finishes or swallows signaling/ICE/DataChannel errors into a transient toast; connection failures, missing login, or mid-session disconnects now transition immediately to `.error` with the exact cause (HTTP status, ICE state, or error message).
+- **Fixed `RTCAudioSession` + remote audio pipeline in `SkydiveWebRTCTransport`**: Properly locks and activates `RTCAudioSession` (`.playAndRecord` + `.voiceChat` + `.defaultToSpeaker` + `.allowBluetoothHFP` + `.mixWithOthers`) without conflicting with a separate `AVAudioSession` activation, attaches a full `RTCPeerConnectionDelegate` for ICE/connection state monitoring and remote audio track enablement, pushes an initial screen frame on connect, and polls WebRTC `media-source` / RTP stats to drive real-time microphone energy on the home screen.
+- **Fixed non-Skydive voice pipelines (`Qwen-Omni` / `Gemini Live` / `Local`)**: `QwenOmniRealtimeBrain.commitAudioTurn` now sends `input_text` directly without deadlocking on an empty `input_audio_buffer.commit` when using on-device ASR, and `KairosSpeechListener` adds a 1.1s silence endpointing timer so utterances finalize promptly.
+- **Always-detailed `DeviceHubPhoneConnection.describeError`**: Includes `MediaFailureProbe` events, decoder configuration, and `NSUnderlyingErrorKey` chains across all `DeviceHubError` cases.
+
+### Added
+- **Real-time diagnostic log system (`KairosLogStore` / `KairosLog`)**: Thread-safe ring buffer + JSONL disk persistence with automatic secret redaction (Bearer tokens, cookies, JWTs, API keys) across 6 channels (`WebRTC`, `Audio`, `Brain`, `Device`, `Loop`, `Error`).
+- **Drawer diagnostic console (`KairosLogConsoleView`)**: Collapsed-by-default「实时诊断日志」paper card in the drawer with inline preview and a full-screen console sheet supporting category filter pills, keyword search, auto-scroll, one-tap copy, `.jsonl` share export, and clear.
+- **Minimalist live mic level indicator**: 5-bar micro-waveform beside「聆听中」and enhanced orb aura response driven by real microphone energy (WebRTC `audioLevel` or `AVAudioEngine` RMS).
+
 ## [0.1.3] - 2026-12-19
 
 ### Fixed

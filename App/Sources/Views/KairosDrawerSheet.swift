@@ -24,6 +24,8 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
     @State private var expandAPIKeys = false
     @State private var expandChatGPT = false
     @State private var expandPhone = false
+    @State private var expandLogs = false
+    @State private var isFullLogConsolePresented = false
     @State private var copiedDeviceCode = false
     @Environment(\.openURL) private var openURL
 
@@ -81,6 +83,7 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
                         recordingDisclosureCard
                         costLedgerDisclosureCard
                         apiKeysDisclosureCard
+                        logsDisclosureCard
                     }
                 }
                 .padding(.horizontal, KairosTheme.screenGutter)
@@ -118,6 +121,10 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
             InAppBrowser(url: page.url).ignoresSafeArea()
         }
         #endif
+        .sheet(isPresented: $isFullLogConsolePresented) {
+            KairosLogConsoleSheet(viewModel: viewModel)
+                .presentationDragIndicator(.visible)
+        }
     }
 
     private var browserURL: URL? {
@@ -826,6 +833,22 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
                         Divider().overlay(KairosTheme.hairlineStroke)
                     }
                 }
+            }
+        }
+    }
+
+    private var logsDisclosureCard: some View {
+        let count = viewModel.diagnosticLogs.count
+        let errCount = viewModel.diagnosticErrorCount
+        let summary = errCount > 0 ? "\(count) 条 · \(errCount) 错误" : "\(count) 条"
+        return collapsiblePaperGroup(
+            title: "实时诊断日志",
+            summary: summary,
+            systemImage: "waveform.path.ecg.rectangle",
+            isExpanded: $expandLogs
+        ) {
+            KairosLogDrawerPreview(viewModel: viewModel) {
+                isFullLogConsolePresented = true
             }
         }
     }

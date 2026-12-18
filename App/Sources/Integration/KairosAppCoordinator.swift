@@ -53,6 +53,11 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     @Published private(set) var apiKeySlots: [KairosAPIKeySlot] = []
     @Published private(set) var chatGPTAccount: KairosChatGPTAccountState = .signedOut
     @Published private(set) var phoneLink: KairosPhoneLinkStatus = .idle
+    @Published private(set) var diagnosticLogs: [KairosLogEntry] = []
+
+    var diagnosticErrorCount: Int {
+        diagnosticLogs.filter { $0.level == .error || $0.category == .error }.count
+    }
 
     let externalProxyRuleSnippet = """
     # Kairos loopback: let the on-device developer service bypass your proxy
@@ -106,6 +111,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     private var recordingStartedAt: Date?
     private var recordingStarting = false
     private let defaults: UserDefaults
+    private var logSubscriptionID: UUID?
 
     private static let usdPerCNY = 1 / 7.25
 
@@ -127,7 +133,57 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         #endif
         wireListener()
         observeIslandButtons()
+        subscribeLogs()
+        KairosLog.info(.loop, source: "Coordinator", "Kairos initialized", metadata: [
+            "brain": selectedBrainID.rawValue,
+            "tunnelMode": tunnelMode.rawValue
+        ])
         Task { await refreshQuota() }
+    }
+
+    deinit {
+        if let id = logSubscriptionID {
+            KairosLogStore.shared.unsubscribe(id)
+        }
+    }
+
+    private func subscribeLogs() {
+        diagnosticLogs = KairosLogStore.shared.snapshot()
+        logSubscriptionID = KairosLogStore.shared.subscribe { [weak self] entry in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.diagnosticLogs.append(entry)
+                if self.diagnosticLogs.count > 1000 {
+                    self.diagnosticLogs.removeFirst(self.diagnosticLogs.count - 1000)
+                }
+            }
+        }
+    }
+
+    func copyDiagnosticLogs(_ entries: [KairosLogEntry]? = nil) {
+        let text = KairosLogStore.shared.exportPlainText(filtered: entries)
+        #if canImport(UIKit)
+        UIPasteboard.general.string = text
+        #else
+        _ = text
+        #endif
+        hint("已复制日志")
+    }
+
+    func exportDiagnosticLogsFile(_ entries: [KairosLogEntry]? = nil) -> URL? {
+        do {
+            return try KairosLogStore.shared.exportJSONLFile(filtered: entries)
+        } catch {
+            KairosLog.error(.error, source: "Coordinator", "Export JSONL failed: \(error.localizedDescription)")
+            hint("导出日志失败")
+            return nil
+        }
+    }
+
+    func clearDiagnosticLogs() {
+        KairosLogStore.shared.clear()
+        diagnosticLogs.removeAll()
+        hint("已清空日志")
     }
 
     // MARK: Primary actions
@@ -210,12 +266,20 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
                 guard let self, self.sessionActive, self.selectedBrainID == brainID else { return }
                 self.buildLoop()
                 if nowWebRTC {
-                    await self.connectWebRTCBrainIfNeeded()
+                    self.setPhase(.acting(summary: "正在连接 Skydive…"))
+                    let ok = await self.connectWebRTCBrainIfNeeded()
+                    if ok, self.sessionActive, self.selectedBrainID == brainID {
+                        self.setPhase(.listening)
+                    }
                 } else if wasWebRTC || !self.listener.isRunning {
                     do {
+                        try await self.audioSession.activateVoiceChatAEC()
                         try await self.listener.start()
                         self.mixer = PCMBypassMixer(targetRate: self.listener.sampleRate)
+                        self.setPhase(.listening)
                     } catch {
+                        KairosLog.error(.audio, source: "Coordinator", "Switch brain mic start failed: \(error.localizedDescription)")
+                        self.sessionActive = false
                         self.setPhase(.error(message: error.localizedDescription))
                     }
                 }
@@ -513,9 +577,11 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         guard !sessionActive else { return }
         sessionActive = true
         sessionTotalCostUSD = 0
-        sessionPhase = .listening
-        island.start(KairosLiveActivityController.contentState(for: .listening, brainName: selectedBrain.displayName, heard: ""))
-        do { try await audioSession.activateVoiceChatAEC() } catch { /* the engine still runs on the default route */ }
+        KairosLog.info(.loop, source: "Coordinator", "Starting session", metadata: [
+            "brain": selectedBrainID.rawValue,
+            "phoneReady": "\(phoneLink.isReady)",
+            "chatGPTSignedIn": "\(account.signedIn)"
+        ])
         await applyTTSMode()
         await prepareLoopback()
         if loop == nil { buildLoop() }
@@ -523,34 +589,67 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             // Mutually exclusive with SFSpeechRecognizer: WebRTC owns the mic in ChatGPT Skydive mode.
             listener.stop()
             audioLevel = 0
-            guard await AVAudioApplication.requestRecordPermission() else {
+            guard account.signedIn else {
                 sessionActive = false
-                setPhase(.error(message: KairosSpeechListener.Failure.microphoneDenied.localizedDescription))
+                let msg = "请先在抽屉里登录 ChatGPT"
+                KairosLog.error(.brain, source: "Coordinator", "Cannot start Skydive: not signed in")
+                setPhase(.error(message: msg))
                 return
             }
+            guard await AVAudioApplication.requestRecordPermission() else {
+                sessionActive = false
+                let msg = KairosSpeechListener.Failure.microphoneDenied.localizedDescription
+                KairosLog.error(.audio, source: "Coordinator", "Microphone permission denied")
+                setPhase(.error(message: msg))
+                return
+            }
+            setPhase(.acting(summary: "正在连接 Skydive…"))
+            island.start(KairosLiveActivityController.contentState(for: .acting(summary: "正在连接 Skydive…"), brainName: selectedBrain.displayName, heard: ""))
             skydiveTransport?.setMicrophoneEnabled(!isMuted)
-            await connectWebRTCBrainIfNeeded()
-            if sessionActive { hint("会话已启动") }
+            let ok = await connectWebRTCBrainIfNeeded()
+            guard ok, sessionActive else { return }
+            if let frame = deviceHub?.latestImage, let transport = skydiveTransport {
+                await transport.pushScreen(frame.image, at: frame.receivedAt)
+            }
+            setPhase(.listening)
+            hint("Skydive 已连通，请说话")
         } else {
+            do {
+                try await audioSession.activateVoiceChatAEC()
+                KairosLog.info(.audio, source: "Coordinator", "AVAudioSession voiceChat AEC activated")
+            } catch {
+                KairosLog.warn(.audio, source: "Coordinator", "AVAudioSession activation warning: \(error.localizedDescription)")
+            }
             do {
                 try await listener.start()
                 mixer = PCMBypassMixer(targetRate: listener.sampleRate)
+                setPhase(.listening)
+                island.start(KairosLiveActivityController.contentState(for: .listening, brainName: selectedBrain.displayName, heard: ""))
                 hint("会话已启动")
             } catch {
                 sessionActive = false
+                KairosLog.error(.audio, source: "Coordinator", "SpeechListener start failed: \(error.localizedDescription)")
                 setPhase(.error(message: error.localizedDescription))
             }
         }
     }
 
-    private func connectWebRTCBrainIfNeeded() async {
-        guard usesExternalWebRTCMic, let liveModel else { return }
+    @discardableResult
+    private func connectWebRTCBrainIfNeeded() async -> Bool {
+        guard usesExternalWebRTCMic, let liveModel else { return false }
         let size = deviceHub?.currentScreenSize ?? PhoneScreenSize(width: 720, height: 1560)
         do {
             try await liveModel.connectIfNeeded(viewportWidth: size.width, viewportHeight: size.height)
             skydiveTransport?.setMicrophoneEnabled(!isMuted)
+            return true
         } catch {
-            if sessionActive { hint(error.localizedDescription) }
+            KairosLog.error(.webrtc, source: "Coordinator", "WebRTC connect failed: \(error.localizedDescription)")
+            if sessionActive {
+                sessionActive = false
+                audioLevel = 0
+                setPhase(.error(message: error.localizedDescription))
+            }
+            return false
         }
     }
 
@@ -593,6 +692,17 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         case .chatgptSkydive:
             let transport = SkydiveWebRTCTransport(account: account)
             transport.setMicrophoneEnabled(!isMuted)
+            transport.onAudioLevel = { [weak self] level in
+                guard let self, self.sessionActive, self.usesExternalWebRTCMic else { return }
+                self.audioLevel = self.isMuted ? 0 : level
+            }
+            transport.onStateError = { [weak self] reason in
+                guard let self, self.sessionActive, self.usesExternalWebRTCMic else { return }
+                KairosLog.error(.webrtc, source: "Coordinator", "Skydive transport error: \(reason)")
+                self.sessionActive = false
+                self.audioLevel = 0
+                self.setPhase(.error(message: reason))
+            }
             skydiveTransport = transport
             startScreenPump(into: transport)
             brain = ChatGPTSkydiveBrain(transport: transport,
@@ -703,6 +813,15 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     }
 
     private func setPhase(_ phase: KairosSessionPhase) {
+        if phase != sessionPhase {
+            let level: KairosLogLevel = if case .error = phase { .error } else { .info }
+            KairosLogStore.shared.append(
+                category: level == .error ? .error : .loop,
+                level: level,
+                source: "Coordinator",
+                message: "Phase -> \(phase.statusLine)"
+            )
+        }
         withAnimation(KairosMotion.calmTransition) { sessionPhase = phase }
         let heard: String = if case .confirming = phase { "" } else { lastHeard }
         island.update(KairosLiveActivityController.contentState(for: phase, brainName: selectedBrain.displayName, heard: heard))
@@ -762,9 +881,17 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
                 Task { await loop.handle(utterance: "语音指令") }
             }
         case .disconnected(let reason):
-            if sessionActive { hint("大脑连接断开：\(reason)") }
+            KairosLog.error(.brain, source: "Coordinator", "Brain disconnected: \(reason)")
+            if sessionActive {
+                sessionActive = false
+                audioLevel = 0
+                setPhase(.error(message: "连接断开：\(reason)"))
+            }
         case .error(let message):
-            if sessionActive { hint(message) }
+            KairosLog.error(.brain, source: "Coordinator", "Brain error: \(message)")
+            if sessionActive {
+                setPhase(.error(message: message))
+            }
         }
     }
 

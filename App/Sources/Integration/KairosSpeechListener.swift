@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import KairosBrain
 import KairosSpeech
 import Speech
 
@@ -38,6 +39,7 @@ final class KairosSpeechListener {
     private var running = false
     private var lastPartial = ""
     private var speaking = false
+    private var endpointTask: Task<Void, Never>?
     private let hostStart = CMClockGetTime(CMClockGetHostTimeClock())
 
     var isRunning: Bool { running }
@@ -65,12 +67,18 @@ final class KairosSpeechListener {
         engine.prepare()
         try engine.start()
         running = true
+        KairosLog.info(.audio, source: "SpeechListener", "AVAudioEngine started", metadata: [
+            "sampleRate": "\(Int(sampleRate))",
+            "onDeviceASR": "\(recognizer.supportsOnDeviceRecognition)"
+        ])
         beginRecognition(with: recognizer)
     }
 
     func stop() {
         guard running else { return }
         running = false
+        endpointTask?.cancel()
+        endpointTask = nil
         task?.cancel()
         task = nil
         request?.endAudio()
@@ -79,6 +87,7 @@ final class KairosSpeechListener {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         onLevel?(0)
+        KairosLog.info(.audio, source: "SpeechListener", "AVAudioEngine stopped")
     }
 
     /// Plays a realtime brain's native voice through the same engine, so the voice-processing
@@ -118,22 +127,61 @@ final class KairosSpeechListener {
         task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             let text = result?.bestTranscription.formattedString
             let isFinal = result?.isFinal ?? false
-            let failed = error != nil
-            Task { @MainActor in self?.handle(text: text, isFinal: isFinal, failed: failed) }
+            let errorMessage = error?.localizedDescription
+            Task { @MainActor in self?.handle(text: text, isFinal: isFinal, errorMessage: errorMessage) }
         }
     }
 
-    private func handle(text: String?, isFinal: Bool, failed: Bool) {
+    private func handle(text: String?, isFinal: Bool, errorMessage: String?) {
         guard running else { return }
         if let text, !text.isEmpty, text != lastPartial {
             lastPartial = text
-            if isFinal { onUtterance?(text) } else { onPartial?(text) }
+            if isFinal {
+                endpointTask?.cancel()
+                endpointTask = nil
+                KairosLog.info(.audio, source: "SpeechListener", "Utterance finalized (\(text.count) chars)")
+                onUtterance?(text)
+            } else {
+                onPartial?(text)
+                scheduleSilenceEndpoint()
+            }
         }
-        if isFinal || failed, let recognizer {
+        if isFinal || errorMessage != nil, let recognizer {
+            endpointTask?.cancel()
+            endpointTask = nil
+            if errorMessage != nil, !lastPartial.isEmpty, !isFinal {
+                let committed = lastPartial
+                lastPartial = ""
+                KairosLog.info(.audio, source: "SpeechListener", "Committing partial on recognizer reset (\(committed.count) chars)")
+                onUtterance?(committed)
+            } else if let errorMessage {
+                KairosLog.debug(.audio, source: "SpeechListener", "ASR cycle reset: \(errorMessage)")
+            }
             // One recognition task per utterance; start the next right away (continuous listening).
             task = nil
             request?.endAudio()
             beginRecognition(with: recognizer)
+        }
+    }
+
+    /// On-device `SFSpeechRecognizer` often keeps streaming partials without emitting `isFinal`
+    /// between sentences. Finalize after 1.1s of quiet so non-WebRTC brains always receive utterances.
+    private func scheduleSilenceEndpoint() {
+        endpointTask?.cancel()
+        let snapshot = lastPartial
+        endpointTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1100))
+            guard !Task.isCancelled, let self, self.running, !self.speaking,
+                  !snapshot.isEmpty, self.lastPartial == snapshot else { return }
+            self.lastPartial = ""
+            KairosLog.info(.audio, source: "SpeechListener", "Silence endpoint -> committing utterance (\(snapshot.count) chars)")
+            self.onUtterance?(snapshot)
+            self.task?.cancel()
+            self.task = nil
+            self.request?.endAudio()
+            if let recognizer = self.recognizer {
+                self.beginRecognition(with: recognizer)
+            }
         }
     }
 

@@ -213,7 +213,8 @@ struct QwenOmniRealtimeTests {
         let sessionObj = sessionUpdate?["session"] as? [String: Any]
         #expect((sessionObj?["presence_penalty"] as? Double) == 0.0)
 
-        // Verify commitAudioTurn waits for input_audio_buffer.committed before sending response.create
+        // Verify commitAudioTurn waits for input_audio_buffer.committed before sending response.create when audio was appended
+        try await brain.sendAudioPCM16(Data(repeating: 1, count: 320), sampleRate: 16_000)
         let commitTask = Task {
             try await brain.commitAudioTurn(userText: "打开设置")
         }
@@ -245,6 +246,31 @@ struct QwenOmniRealtimeTests {
         // Verify point:[500, 250] 0-1000 coordinate decoding
         let pointAction = QwenOmniRealtimeBrain.decodeNormalizedPoint([500, 250], viewportWidth: 400, viewportHeight: 800)
         #expect(pointAction == .tapPoint(x: 200, y: 200))
+
+        await brain.disconnect()
+    }
+
+    @Test("Qwen text-only turn sends input_text and response.create without empty audio commit deadlock")
+    func qwenTextOnlyTurnSkipsEmptyAudioCommit() async throws {
+        let transport = MockWebSocketTransport()
+        let secrets = InMemorySecretProvider([.dashscopeAPIKey: "test-dashscope-key"])
+        let brain = QwenOmniRealtimeBrain(transport: transport, secretProvider: secrets)
+
+        try await brain.connect(configuration: LiveBrainSessionConfig(
+            sessionID: "s-qwen-text",
+            goal: "看看天气",
+            viewportWidth: 400,
+            viewportHeight: 800
+        ))
+
+        try await brain.commitAudioTurn(userText: "看看天气")
+
+        let sentTypes = (await transport.sentTexts()).compactMap {
+            (try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])?["type"] as? String
+        }
+        #expect(!sentTypes.contains("input_audio_buffer.commit"))
+        #expect(sentTypes.contains("conversation.item.create"))
+        #expect(sentTypes.contains("response.create"))
 
         await brain.disconnect()
     }
@@ -419,5 +445,59 @@ struct KairosDiagnosticsLoggerTests {
 
         #expect(abs(await logger.totalEstimatedCostCNY() - 0.012) < 1e-9)
         #expect(await logger.totalTokens() == 1197)
+    }
+}
+
+// MARK: - KairosLogStore Tests
+
+@Suite("KairosLogStore")
+struct KairosLogStoreTests {
+    @Test("Redacts Bearer tokens, cookies, JWTs, API keys, and sensitive metadata keys")
+    func redactsSecretsBeforeStorageAndExport() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kairos-log-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("diag.jsonl")
+
+        let store = KairosLogStore(maxEntries: 60, fileURL: fileURL)
+        let entry = store.append(
+            category: .webrtc,
+            level: .info,
+            source: "Test",
+            message: "Authorization: Bearer supersecret123456 Cookie=sess_abc999 key=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456",
+            metadata: [
+                "authorization": "Bearer leaked_value",
+                "access_token": "tok_secret_value",
+                "status": "200"
+            ]
+        )
+
+        #expect(!entry.message.contains("supersecret123456"))
+        #expect(!entry.message.contains("sess_abc999"))
+        #expect(!entry.message.contains("eyJhbGciOiJIUzI1NiJ9"))
+        #expect(entry.message.contains("[REDACTED]"))
+        #expect(entry.metadata["authorization"] == "[REDACTED]")
+        #expect(entry.metadata["access_token"] == "[REDACTED]")
+        #expect(entry.metadata["status"] == "200")
+
+        let exportedURL = try store.exportJSONLFile(directory: dir)
+        let exported = try String(contentsOf: exportedURL, encoding: .utf8)
+        #expect(!exported.contains("supersecret123456"))
+        #expect(!exported.contains("leaked_value"))
+        #expect(exported.contains("\"category\":\"webrtc\""))
+    }
+
+    @Test("Enforces ring buffer capacity and supports clearing")
+    func ringBufferAndClear() {
+        let store = KairosLogStore(maxEntries: 50, fileURL: nil)
+        for i in 0..<75 {
+            store.append(category: .loop, level: .debug, source: "RingTest", message: "entry-\(i)")
+        }
+        let snap = store.snapshot()
+        #expect(snap.count == 50)
+        #expect(snap.first?.message == "entry-25")
+        #expect(snap.last?.message == "entry-74")
+
+        store.clear()
+        #expect(store.snapshot().isEmpty)
     }
 }

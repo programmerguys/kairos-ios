@@ -219,6 +219,9 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
             viewportHeight: configuration.viewportHeight
         )
         isConnected = true
+        KairosLog.info(.brain, source: "SkydiveBrain", "Connected", metadata: [
+            "viewport": "\(configuration.viewportWidth)x\(configuration.viewportHeight)"
+        ])
         continuation.yield(.connected)
 
         receiveTask = Task { [weak self] in
@@ -307,6 +310,7 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
         }
         if isConnected {
             isConnected = false
+            KairosLog.warn(.webrtc, source: "SkydiveBrain", "DataChannel stream closed")
             continuation.yield(.disconnected(reason: "DataChannel closed"))
         }
     }
@@ -318,12 +322,17 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
 
         switch type {
         case "session.closed", "error":
-            let message = (event["message"] as? String) ?? "Skydive session ended (\(type))"
+            let errDict = event["error"] as? [String: Any]
+            let message = (event["message"] as? String)
+                ?? (errDict?["message"] as? String)
+                ?? "Skydive session ended (\(type))"
+            KairosLog.error(.webrtc, source: "SkydiveBrain", "Received \(type): \(message)")
             isConnected = false
             continuation.yield(.disconnected(reason: message))
 
         case "computer.commands":
             guard let updates = event["updates"] as? [[String: Any]] else { return }
+            KairosLog.info(.webrtc, source: "SkydiveBrain", "Received computer.commands", metadata: ["updates": "\(updates.count)"])
             for item in updates where item["op"] as? String == "ready" {
                 guard let id = item["command_id"] as? String, !id.isEmpty,
                       let body = item["command"] as? [String: Any]
@@ -332,25 +341,28 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
                 if processedCommandReceipts[id] != nil { continue }
 
                 if body["type"] as? String == "computer.hangup" {
+                    KairosLog.info(.brain, source: "SkydiveBrain", "Decoded command: computer.hangup", metadata: ["id": id])
                     continuation.yield(.action(commandID: id, action: .done(summary: "Session finished")))
                     continue
                 }
                 do {
                     if let action = try decoder.decode(body) {
+                        KairosLog.info(.brain, source: "SkydiveBrain", "Decoded command: \(body["type"] as? String ?? "?") -> \(action)", metadata: ["id": id])
                         continuation.yield(.action(commandID: id, action: action))
                     }
                 } catch {
+                    KairosLog.error(.brain, source: "SkydiveBrain", "Decode failed: \(error.localizedDescription)", metadata: ["id": id])
                     continuation.yield(.error(error.localizedDescription))
                 }
             }
 
-        case "response.text.delta":
+        case "response.text.delta", "response.audio_transcript.delta":
             if let delta = event["delta"] as? String {
                 continuation.yield(.textDelta(delta))
             }
 
         default:
-            break
+            KairosLog.debug(.webrtc, source: "SkydiveBrain", "Unhandled DC event: \(type)")
         }
     }
 }

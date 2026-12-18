@@ -184,12 +184,20 @@ public struct KairosHomeView<ViewModel: KairosViewModelProtocol>: View {
     }
 
     private var statusReadout: some View {
-        Text(viewModel.sessionPhase.statusLine)
-            .font(KairosTypography.liveStatus)
-            .foregroundStyle(statusReadoutColor)
-            .lineLimit(1)
-            .contentTransition(.numericText())
-            .animation(KairosMotion.calmTransition, value: viewModel.sessionPhase.statusLine)
+        HStack(spacing: 8) {
+            if isListeningPhase {
+                KairosMicLevelBars(level: viewModel.audioLevel)
+                    .transition(.opacity)
+            }
+            Text(viewModel.sessionPhase.statusLine)
+                .font(KairosTypography.liveStatus)
+                .foregroundStyle(statusReadoutColor)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .contentTransition(.numericText())
+        }
+        .padding(.horizontal, 12)
+        .animation(KairosMotion.calmTransition, value: viewModel.sessionPhase.statusLine)
     }
 
     private var statusReadoutColor: Color {
@@ -333,6 +341,27 @@ public struct KairosHomeView<ViewModel: KairosViewModelProtocol>: View {
         let generator = UIImpactFeedbackGenerator(style: style == .light ? .light : .medium)
         generator.impactOccurred()
         #endif
+    }
+}
+
+/// Restrained 5-bar real-time microphone energy indicator beside "聆听中".
+private struct KairosMicLevelBars: View {
+    let level: Float
+    private let weights: [CGFloat] = [0.45, 0.78, 1.0, 0.72, 0.42]
+
+    var body: some View {
+        let clamped = CGFloat(min(max(level, 0), 1))
+        HStack(spacing: 2.5) {
+            ForEach(0..<weights.count, id: \.self) { index in
+                let barHeight = 4 + (11 * clamped * weights[index])
+                Capsule(style: .continuous)
+                    .fill(clamped > 0.08 ? KairosTheme.statusGreenStrong : KairosTheme.textQuaternary)
+                    .frame(width: 2.5, height: barHeight)
+            }
+        }
+        .frame(height: 15, alignment: .center)
+        .animation(.easeOut(duration: 0.11), value: level)
+        .accessibilityHidden(true)
     }
 }
 

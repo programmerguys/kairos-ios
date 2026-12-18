@@ -185,9 +185,22 @@ struct ChatGPTSessionVault: Sendable {
         let body: [String: Any] = ["session": ["type": "skydive", "computer": computer, "context": context],
                                    "transport": ["type": "webrtc", "dcid": 0, "sdp": sdp]]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        var (data, response) = try await http.data(for: request)
+        KairosLog.info(.webrtc, source: "ChatGPTAccount", "POST https://chatgpt.com/realtime/sd", metadata: [
+            "viewport": "\(width)x\(height)",
+            "sdpBytes": "\(sdp.utf8.count)",
+            "hasAccountID": "\(current.accountID != nil)"
+        ])
+        let startedAt = Date()
+        var (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await http.data(for: request)
+        } catch {
+            KairosLog.error(.webrtc, source: "ChatGPTAccount", "Signaling network error: \(error.localizedDescription)")
+            throw ChatGPTAccountError("Skydive 信令连接失败：\(error.localizedDescription)")
+        }
         try Task.checkCancellation()
         if (response as? HTTPURLResponse)?.statusCode == 401 {
+            KairosLog.warn(.webrtc, source: "ChatGPTAccount", "Signaling HTTP 401, renewing OAuth token")
             try await renew(current)
             guard let renewed = session else { throw ChatGPTAccountError("请重新登录 ChatGPT") }
             request.setValue("Bearer " + renewed.access, forHTTPHeaderField: "Authorization")
@@ -195,11 +208,26 @@ struct ChatGPTSessionVault: Sendable {
             try Task.checkCancellation()
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
         guard status == 200 || status == 201,
-              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let transport = json["transport"] as? [String: Any], let answer = transport["sdp"] as? String else {
-            throw ChatGPTAccountError("Skydive 拒绝了会话（HTTP \(status)）：请检查账号权限与用量；非官方协议也可能已变更")
+            let snippet = String(data: data.prefix(240), encoding: .utf8)?
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            KairosLog.error(.webrtc, source: "ChatGPTAccount", "Signaling rejected", metadata: [
+                "status": "\(status)",
+                "elapsedMs": "\(elapsedMs)",
+                "body": snippet
+            ])
+            let detail = snippet.isEmpty ? "" : "（\(String(snippet.prefix(80)))）"
+            throw ChatGPTAccountError("Skydive 拒绝了会话（HTTP \(status)）\(detail)：请检查账号权限与代理规则")
         }
+        KairosLog.info(.webrtc, source: "ChatGPTAccount", "Received SDP answer", metadata: [
+            "status": "\(status)",
+            "elapsedMs": "\(elapsedMs)",
+            "answerBytes": "\(answer.utf8.count)"
+        ])
         return answer
     }
 

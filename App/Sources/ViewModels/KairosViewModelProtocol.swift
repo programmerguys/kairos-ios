@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import KairosBrain
 import SwiftUI
 
 // MARK: - Session & Orb State
@@ -370,6 +371,10 @@ public protocol KairosViewModelProtocol: ObservableObject {
     var chatGPTAccount: KairosChatGPTAccountState { get }
     var phoneLink: KairosPhoneLinkStatus { get }
 
+    // Real-time diagnostic logs (HaiPro OS style console)
+    var diagnosticLogs: [KairosLogEntry] { get }
+    var diagnosticErrorCount: Int { get }
+
     // Primary Actions
     func toggleSession()
     func stopSession()
@@ -394,6 +399,9 @@ public protocol KairosViewModelProtocol: ObservableObject {
     func pairPhone()
     func connectPhone()
     func disconnectPhone()
+    func copyDiagnosticLogs(_ entries: [KairosLogEntry]?)
+    func exportDiagnosticLogsFile(_ entries: [KairosLogEntry]?) -> URL?
+    func clearDiagnosticLogs()
 }
 
 public extension KairosViewModelProtocol {
@@ -433,6 +441,15 @@ public final class MockKairosViewModel: KairosViewModelProtocol {
     @Published public var apiKeySlots: [KairosAPIKeySlot]
     @Published public var chatGPTAccount: KairosChatGPTAccountState = .signedIn
     @Published public var phoneLink = KairosPhoneLinkStatus(stage: .ready, detail: "iPhone · 开发者服务已就绪")
+    @Published public var diagnosticLogs: [KairosLogEntry] = [
+        KairosLogEntry(category: .device, level: .info, source: "DeviceHub", message: "开发者服务已就绪", metadata: ["resolution": "1206x2622"]),
+        KairosLogEntry(category: .webrtc, level: .info, source: "SkydiveWebRTC", message: "DataChannel 0 state -> open", metadata: ["iceState": "connected"]),
+        KairosLogEntry(category: .audio, level: .info, source: "SkydiveWebRTC", message: "Audio uplink confirmed (mic RTP flowing)", metadata: ["txBytes": "4820"])
+    ]
+
+    public var diagnosticErrorCount: Int {
+        diagnosticLogs.filter { $0.level == .error || $0.category == .error }.count
+    }
 
     private var hintDismissTask: Task<Void, Never>?
 
@@ -650,6 +667,25 @@ public final class MockKairosViewModel: KairosViewModelProtocol {
     }
 
     public func disconnectPhone() { phoneLink = .idle }
+
+    public func copyDiagnosticLogs(_ entries: [KairosLogEntry]? = nil) {
+        let text = (entries ?? diagnosticLogs).map(\.formattedLine).joined(separator: "\n")
+        #if canImport(UIKit)
+        UIPasteboard.general.string = text
+        #else
+        _ = text
+        #endif
+        showTransientHint("已复制日志")
+    }
+
+    public func exportDiagnosticLogsFile(_ entries: [KairosLogEntry]? = nil) -> URL? {
+        try? KairosLogStore.shared.exportJSONLFile(filtered: entries ?? diagnosticLogs)
+    }
+
+    public func clearDiagnosticLogs() {
+        diagnosticLogs.removeAll()
+        showTransientHint("已清空日志")
+    }
 
     private func showTransientHint(_ text: String) {
         hintDismissTask?.cancel()

@@ -164,6 +164,7 @@ public actor QwenOmniRealtimeBrain: LiveBrainProtocol {
     /// Pending continuation waiting for `input_audio_buffer.committed` before `response.create`.
     private var commitWaiter: CheckedContinuation<String?, Never>?
     private var pendingCommitUserText: String?
+    private var hasAppendedAudio = false
 
     public init(
         config: QwenOmniRealtimeConfig = .init(),
@@ -197,6 +198,8 @@ public actor QwenOmniRealtimeBrain: LiveBrainProtocol {
             ]
         )
         isConnected = true
+        hasAppendedAudio = false
+        KairosLog.info(.brain, source: "QwenOmni", "WebSocket connected", metadata: ["model": config.model])
 
         // Configure session with presence_penalty = 0 and normalized 0-1000 prompt.
         let sessionUpdate: [String: Any] = [
@@ -233,7 +236,9 @@ public actor QwenOmniRealtimeBrain: LiveBrainProtocol {
             waiter.resume(returning: nil)
         }
         isConnected = false
+        hasAppendedAudio = false
         await transport.close()
+        KairosLog.info(.brain, source: "QwenOmni", "Disconnected by client")
         continuation.yield(.disconnected(reason: "Disconnected by client"))
         continuation.finish()
     }
@@ -274,32 +279,52 @@ public actor QwenOmniRealtimeBrain: LiveBrainProtocol {
             "audio": pcmData.base64EncodedString(),
         ]
         try await sendJSON(appendEvent)
+        hasAppendedAudio = true
     }
 
-    /// Sends `input_audio_buffer.commit`, waits for `input_audio_buffer.committed`,
-    /// records the committed audio item in the sliding window, and only THEN sends `response.create`.
+    /// Sends `input_audio_buffer.commit` (when PCM audio was buffered), waits for
+    /// `input_audio_buffer.committed`, optionally appends `userText` as an `input_text` item,
+    /// and then sends `response.create`.
     public func commitAudioTurn(userText: String?) async throws {
         guard isConnected else { throw LiveBrainError.notConnected }
         pendingCommitUserText = userText
 
-        let commitEvent: [String: Any] = [
-            "event_id": UUID().uuidString,
-            "type": "input_audio_buffer.commit",
-        ]
-        try await sendJSON(commitEvent)
+        if hasAppendedAudio {
+            hasAppendedAudio = false
+            let commitEvent: [String: Any] = [
+                "event_id": UUID().uuidString,
+                "type": "input_audio_buffer.commit",
+            ]
+            try await sendJSON(commitEvent)
 
-        // Wait for server `input_audio_buffer.committed` before sending `response.create`.
-        let committedItemID: String? = await withCheckedContinuation { cont in
-            commitWaiter = cont
+            // Wait for server `input_audio_buffer.committed` before sending `response.create`.
+            let committedItemID: String? = await withCheckedContinuation { cont in
+                commitWaiter = cont
+            }
+
+            if let committedItemID {
+                let staleIDs = contextManager.recordStep(
+                    itemID: committedItemID,
+                    kind: .audio,
+                    summaryNote: userText
+                )
+                try await evictContextItems(staleIDs)
+            }
         }
 
-        if let committedItemID {
-            let staleIDs = contextManager.recordStep(
-                itemID: committedItemID,
-                kind: .audio,
-                summaryNote: userText
-            )
-            try await evictContextItems(staleIDs)
+        if let userText, !userText.isEmpty {
+            let textItem: [String: Any] = [
+                "event_id": UUID().uuidString,
+                "type": "conversation.item.create",
+                "item": [
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        ["type": "input_text", "text": userText],
+                    ],
+                ],
+            ]
+            try await sendJSON(textItem)
         }
 
         guard isConnected else { return }
@@ -316,6 +341,7 @@ public actor QwenOmniRealtimeBrain: LiveBrainProtocol {
             "type": "response.create",
             "response": responsePayload,
         ]
+        KairosLog.info(.brain, source: "QwenOmni", "Sending response.create", metadata: ["hasText": "\(userText?.isEmpty == false)"])
         try await sendJSON(responseCreate)
     }
 
@@ -475,6 +501,11 @@ public actor QwenOmniRealtimeBrain: LiveBrainProtocol {
         case "error":
             let errObj = json["error"] as? [String: Any]
             let msg = (errObj?["message"] as? String) ?? "Qwen-Omni server error"
+            KairosLog.error(.brain, source: "QwenOmni", "Server error: \(msg)")
+            if let waiter = commitWaiter {
+                commitWaiter = nil
+                waiter.resume(returning: nil)
+            }
             continuation.yield(.error(msg))
 
         default:

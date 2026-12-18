@@ -19,6 +19,7 @@ import DeviceHubPersistence
 import DeviceHubTransport
 import Foundation
 import ImageIO
+import KairosBrain
 import KairosDriver
 import KairosTunnel
 import os
@@ -129,14 +130,24 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
 
     func capture(runID: UUID) async throws -> PhoneScreenCapture {
         guard state.isReady, driver.session != nil else { throw PhoneControlError.notReady }
+        let startedAt = Date()
         // A fresh frame normally arrives every ~65 ms; wait briefly after a touch or a rotation.
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while driver.latestFrame.map({ Date().timeIntervalSince($0.metadata.receivedAt) > 1.5 }) ?? true {
-            guard ContinuousClock.now < deadline else { throw Failure.noFrame }
+            guard ContinuousClock.now < deadline else {
+                KairosLog.error(.device, source: "DeviceHub", "Screenshot timed out waiting for fresh frame")
+                throw Failure.noFrame
+            }
             try await Task.sleep(for: .milliseconds(40))
         }
         guard let frame = driver.latestFrame else { throw Failure.noFrame }
         guard let png = Self.encodePNG(frame.image) else { throw Failure.encodingFailed }
+        let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+        KairosLog.debug(.device, source: "DeviceHub", "Captured screenshot", metadata: [
+            "resolution": "\(frame.image.width)x\(frame.image.height)",
+            "pngBytes": "\(png.count)",
+            "elapsedMs": "\(elapsedMs)"
+        ])
         let age = Date().timeIntervalSince(frame.metadata.receivedAt)
         let metadata = PhoneFrame(runID: runID, width: frame.image.width, height: frame.image.height,
                                   capturedAt: ProcessInfo.processInfo.systemUptime - age,
@@ -146,12 +157,27 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
 
     func send(_ event: PhoneInputEvent) async throws {
         guard let session = driver.session, let size = currentScreenSize else { throw Failure.noSession }
+        KairosLog.info(.device, source: "DeviceHub", "HID send: \(Self.describeInput(event, width: size.width, height: size.height))")
         try await session.command(Self.nativeCommand(event, width: size.width, height: size.height))
     }
 
     func pressHome() async throws {
         guard let session = driver.session else { throw Failure.noSession }
+        KairosLog.info(.device, source: "DeviceHub", "HID pressHome")
         try await session.command(.buttonTap(.home))
+    }
+
+    nonisolated static func describeInput(_ event: PhoneInputEvent, width: Int, height: Int) -> String {
+        switch event {
+        case let .tap(x, y):
+            return "tap(\(Int((x * Double(width)).rounded())), \(Int((y * Double(height)).rounded())))"
+        case let .touch(x, y, phase):
+            return "touch.\(phase)(\(Int((x * Double(width)).rounded())), \(Int((y * Double(height)).rounded())))"
+        case .character:
+            return "char"
+        case .releaseAll:
+            return "releaseAll"
+        }
     }
 
     // MARK: Mapping
@@ -230,6 +256,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
 
     private func emitStatus(_ detail: String) {
         Self.logger.notice("stage: \(detail, privacy: .public)")
+        KairosLog.info(.device, source: "DeviceHub", detail)
         onStatusDetail?(detail)
     }
 
@@ -264,6 +291,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         } catch {
             lastErrorDetail = Self.describeError(error)
             Self.logger.error("startTunnel threw: \(self.lastErrorDetail ?? "", privacy: .public)")
+            KairosLog.error(.device, source: "DeviceHub", "startTunnel threw: \(self.lastErrorDetail ?? "")")
             throw PhoneSetupIssue.tunnel
         }
         switch decision.outcome {
@@ -280,6 +308,9 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
             startedTunnel = false
             lastErrorDetail = decision.lastErrorDetail ?? reason.errorDescription ?? reason.rawValue
             Self.logger.error("startTunnel unavailable: \(reason.rawValue, privacy: .public) detail=\(self.lastErrorDetail ?? "", privacy: .public)")
+            KairosLog.error(.device, source: "DeviceHub", "startTunnel unavailable: \(reason.rawValue)", metadata: [
+                "detail": self.lastErrorDetail ?? ""
+            ])
             switch reason {
             case .externalRouteUnreachable, .foreignVPNWouldBeDisplaced, .proxyLoopbackMissing:
                 throw PhoneSetupIssue.externalProxyRouteMissing
@@ -371,6 +402,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         catch {
             lastErrorDetail = Self.describeError(error)
             Self.logger.error("connect error: \(self.lastErrorDetail ?? "", privacy: .public)")
+            KairosLog.error(.device, source: "DeviceHub", "connect failed: \(self.lastErrorDetail ?? "")")
             throw Self.issue(error)
         }
         guard !Task.isCancelled, token == generation else { await opened.disconnect(); throw CancellationError() }
@@ -385,7 +417,13 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
                         self.inputReady = readiness == .ready
                         emit?(.inputReady(self.inputReady))
                     case .ended(let error):
-                        if let error { self.lastErrorDetail = Self.describeError(error, sessionID: opened.id.rawValue) }
+                        if let error {
+                            let desc = Self.describeError(error, sessionID: opened.id.rawValue)
+                            self.lastErrorDetail = desc
+                            KairosLog.error(.device, source: "DeviceHub", "Session ended with error: \(desc)")
+                        } else {
+                            KairosLog.warn(.device, source: "DeviceHub", "Session ended without error")
+                        }
                         emit?(.ended(error.map { Self.issue($0) } ?? .connectionLost)); return
                     default: break
                     }
@@ -393,7 +431,9 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
                 if !Task.isCancelled { emit?(.ended(.connectionLost)) }
             } catch {
                 if !Task.isCancelled {
-                    self?.lastErrorDetail = Self.describeError(error, sessionID: opened.id.rawValue)
+                    let desc = Self.describeError(error, sessionID: opened.id.rawValue)
+                    self?.lastErrorDetail = desc
+                    KairosLog.error(.device, source: "DeviceHub", "Session event stream threw: \(desc)")
                     emit?(.ended(Self.issue(error)))
                 }
             }
@@ -427,16 +467,17 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
 
     static func describeError(_ error: Error, sessionID: UUID? = nil) -> String {
         if let tunnelError = error as? TunnelError {
-            return tunnelError.errorDescription ?? String(describing: tunnelError)
+            return "TunnelError: \(tunnelError.errorDescription ?? String(describing: tunnelError))"
         }
         if let hubError = error as? DeviceHubError {
             var base = "DeviceHubError.\(hubError): \(hubError.localizedDescription)"
-            if hubError == .decoderFailed, let sessionID {
-                let events = MediaFailureProbe.shared.snapshot(generation: SessionGeneration(rawValue: sessionID))
+            if let sessionID {
+                let gen = SessionGeneration(rawValue: sessionID)
+                let events = MediaFailureProbe.shared.snapshot(generation: gen)
                 if let last = events.last {
                     let parts = [
-                        last.source.rawValue,
-                        last.detail,
+                        "source=\(last.source.rawValue)",
+                        last.detail.map { "detail=\($0)" },
                         last.status.map { "status=\($0)" },
                         last.nativeCode.map { "code=\($0)" },
                         last.nativeStage.map { "stage=\($0)" }
@@ -445,11 +486,23 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
                         base += " [\(parts.joined(separator: ", "))]"
                     }
                 }
+                if let cfg = MediaFailureProbe.shared.decoderConfigurations(generation: gen).last {
+                    let hw = cfg.hardwareAccelerated.map { "\($0)" } ?? "nil"
+                    base += " [decoder=\(cfg.requestedMode.rawValue), hw=\(hw), qStatus=\(cfg.hardwareQueryStatus)]"
+                }
+            }
+            let ns = error as NSError
+            if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+                base += " <- \(underlying.domain) (\(underlying.code)): \(underlying.localizedDescription)"
             }
             return base
         }
         let ns = error as NSError
-        return "\(ns.domain) (\(ns.code)): \(ns.localizedDescription)"
+        var base = "\(ns.domain) (\(ns.code)): \(ns.localizedDescription)"
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+            base += " <- \(underlying.domain) (\(underlying.code)): \(underlying.localizedDescription)"
+        }
+        return base
     }
 
     static func issue(_ error: Error) -> PhoneSetupIssue {

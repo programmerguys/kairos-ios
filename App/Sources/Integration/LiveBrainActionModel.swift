@@ -149,6 +149,10 @@ actor LiveBrainActionModel: ActionModel {
     private func connectIfNeeded(goal: String, width: Int, height: Int) async throws {
         guard !connected else { return }
         startPump()
+        KairosLog.info(.brain, source: "LiveBrain", "Connecting brain: \(name)", metadata: [
+            "provider": brain.providerID.rawValue,
+            "viewport": "\(width)x\(height)"
+        ])
         try await brain.connect(configuration: LiveBrainSessionConfig(goal: goal, viewportWidth: width, viewportHeight: height))
         connected = true
     }
@@ -161,6 +165,13 @@ actor LiveBrainActionModel: ActionModel {
         guard let reply else { return }
         let total = ContinuousClock.now - started
         let first = firstEventAt ?? total
+        KairosLog.info(.brain, source: "LiveBrain", "Turn finished", metadata: [
+            "brain": name,
+            "ttftMs": "\(Int(first.milliseconds))",
+            "totalMs": "\(Int(total.milliseconds))",
+            "inTok": "\(tokens.textInput)",
+            "outTok": "\(tokens.textOutput)"
+        ])
         reply.yield(.finished(ModelTiming(firstTokenMs: first.milliseconds, firstActionMs: first.milliseconds,
                                           totalMs: total.milliseconds, promptTokens: tokens.textInput,
                                           completionTokens: tokens.textOutput)))

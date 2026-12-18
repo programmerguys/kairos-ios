@@ -1,11 +1,13 @@
 // Derived from cell-use / skydive-ios (Examples/CellUseDemo/GlideLive.swift @ ce85dbd4), Apache-2.0.
 // Copyright 2026 Raynan Wuyep and cell-use contributors. See Licenses/cell-use-NOTICE.txt.
-// Modified for Kairos (2026-12-18):
+// Modified for Kairos (2026-12-18 / 2026-12-19):
 // - Only the transport is kept (peer connection, mic track, screen track, negotiated DataChannel 0,
 //   SDP offer/answer via ChatGPTAccount). Command decoding and receipts live in
 //   KairosBrain.ChatGPTSkydiveBrain; touch delivery lives in AgentLoop + DriverPhoneControl.
 // - No `timely()` / frame-age / portrait gates: every frame is sent, and a rotated screen just
 //   resizes the pixel pool (SkydiveRenderer adapts) without renegotiating or dropping the session.
+// - Full RTCPeerConnectionDelegate diagnostics, properly locked RTCAudioSession activation,
+//   remote audio track enablement, and real-time mic audioLevel + RTP stats telemetry.
 
 import AVFoundation
 import CoreGraphics
@@ -21,20 +23,139 @@ private final class ChannelEvents: NSObject, RTCDataChannelDelegate, @unchecked 
     private let sink: AsyncStream<Data>.Continuation
     let opened: AsyncStream<RTCDataChannelState>
     private let openSink: AsyncStream<RTCDataChannelState>.Continuation
+    var onStateChange: (@Sendable (RTCDataChannelState) -> Void)?
 
     override init() {
         (stream, sink) = AsyncStream.makeStream(of: Data.self, bufferingPolicy: .bufferingOldest(64))
         (opened, openSink) = AsyncStream.makeStream(of: RTCDataChannelState.self, bufferingPolicy: .bufferingNewest(1))
         super.init()
     }
+
     func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
-        openSink.yield(dataChannel.readyState)
-        if dataChannel.readyState == .closed { finish() }
+        let state = dataChannel.readyState
+        openSink.yield(state)
+        onStateChange?(state)
+        if state == .closed { finish() }
     }
+
     func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
         if case .dropped = sink.yield(buffer.data) { finish() }
     }
-    func finish() { sink.finish(); openSink.finish() }
+
+    func finish() {
+        sink.finish()
+        openSink.finish()
+    }
+}
+
+/// Observes PeerConnection lifecycle (ICE, DTLS/connection state, remote audio tracks) on WebRTC's thread.
+private final class PeerEvents: NSObject, RTCPeerConnectionDelegate, @unchecked Sendable {
+    var onICEState: (@Sendable (RTCIceConnectionState) -> Void)?
+    var onConnectionState: (@Sendable (RTCPeerConnectionState) -> Void)?
+    var onGatheringState: (@Sendable (RTCIceGatheringState) -> Void)?
+    var onRemoteAudioTrack: (@Sendable (String) -> Void)?
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange stateChanged: RTCSignalingState) {
+        KairosLog.debug(.webrtc, source: "SkydiveWebRTC", "Signaling state -> \(Self.name(stateChanged))")
+    }
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {
+        for track in stream.audioTracks {
+            track.isEnabled = true
+            onRemoteAudioTrack?(track.trackId)
+        }
+    }
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
+
+    func peerConnectionShouldNegotiate(_ peerConnection: RTCPeerConnection) {}
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
+        onICEState?(newState)
+    }
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {
+        onGatheringState?(newState)
+    }
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {}
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
+        KairosLog.info(.webrtc, source: "SkydiveWebRTC", "Remote DataChannel opened", metadata: [
+            "label": dataChannel.label,
+            "id": "\(dataChannel.channelId)"
+        ])
+    }
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCPeerConnectionState) {
+        onConnectionState?(newState)
+    }
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didAdd rtpReceiver: RTCRtpReceiver, streams mediaStreams: [RTCMediaStream]) {
+        if let audioTrack = rtpReceiver.track as? RTCAudioTrack {
+            audioTrack.isEnabled = true
+            onRemoteAudioTrack?(audioTrack.trackId)
+        }
+    }
+
+    static func name(_ state: RTCSignalingState) -> String {
+        switch state {
+        case .stable: return "stable"
+        case .haveLocalOffer: return "haveLocalOffer"
+        case .haveLocalPrAnswer: return "haveLocalPrAnswer"
+        case .haveRemoteOffer: return "haveRemoteOffer"
+        case .haveRemotePrAnswer: return "haveRemotePrAnswer"
+        case .closed: return "closed"
+        @unknown default: return "unknown(\(state.rawValue))"
+        }
+    }
+
+    static func name(_ state: RTCIceConnectionState) -> String {
+        switch state {
+        case .new: return "new"
+        case .checking: return "checking"
+        case .connected: return "connected"
+        case .completed: return "completed"
+        case .failed: return "failed"
+        case .disconnected: return "disconnected"
+        case .closed: return "closed"
+        case .count: return "count"
+        @unknown default: return "unknown(\(state.rawValue))"
+        }
+    }
+
+    static func name(_ state: RTCPeerConnectionState) -> String {
+        switch state {
+        case .new: return "new"
+        case .connecting: return "connecting"
+        case .connected: return "connected"
+        case .disconnected: return "disconnected"
+        case .failed: return "failed"
+        case .closed: return "closed"
+        @unknown default: return "unknown(\(state.rawValue))"
+        }
+    }
+
+    static func name(_ state: RTCIceGatheringState) -> String {
+        switch state {
+        case .new: return "new"
+        case .gathering: return "gathering"
+        case .complete: return "complete"
+        @unknown default: return "unknown(\(state.rawValue))"
+        }
+    }
+
+    static func name(_ state: RTCDataChannelState) -> String {
+        switch state {
+        case .connecting: return "connecting"
+        case .open: return "open"
+        case .closing: return "closing"
+        case .closed: return "closed"
+        @unknown default: return "unknown(\(state.rawValue))"
+        }
+    }
 }
 
 /// The real ChatGPT Skydive transport: WebRTC (unified plan) with
@@ -51,14 +172,14 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
     }()
 
     enum Failure: Error, LocalizedError {
-        case peer, microphone, screen, channel, channelTimeout, notConnected
+        case peer, microphone, screen, channel, channelTimeout(iceState: String), notConnected
         var errorDescription: String? {
             switch self {
             case .peer: "WebRTC 无法启动"
             case .microphone: "麦克风音轨不可用"
             case .screen: "屏幕视频轨不可用"
             case .channel: "无法创建 Skydive 指令通道"
-            case .channelTimeout: "Skydive 指令通道未能打开"
+            case .channelTimeout(let iceState): "Skydive 指令通道未能打开（ICE: \(iceState)），请检查代理 UDP/WebRTC 转发"
             case .notConnected: "Skydive 尚未连接"
             }
         }
@@ -71,9 +192,11 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
     private let incomingSink: AsyncStream<Data>.Continuation
     private let account: ChatGPTAccount
     private var peer: RTCPeerConnection?
+    private var peerEvents: PeerEvents?
     private var channel: RTCDataChannel?
     private var events: ChannelEvents?
     private var forward: Task<Void, Never>?
+    private var statsTask: Task<Void, Never>?
     private var microphone: RTCAudioTrack?
     private var microphoneRequestedEnabled = true
     private var source: RTCVideoSource?
@@ -81,6 +204,21 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
     private var renderer: SkydiveRenderer?
     private var viewport = (width: 720, height: 1560)
     private var sending = false
+
+    // Telemetry counters
+    private var pushedFramesSinceLastLog = 0
+    private var totalPushedFrames = 0
+    private var lastVideoLogAt = Date.distantPast
+    private var lastStatsLogAt = Date.distantPast
+    private var connectedAt: Date?
+    private var loggedFirstAudioTx = false
+    private var loggedFirstAudioRx = false
+    private var warnedNoAudioTx = false
+
+    /// Real-time microphone energy in [0, 1] extracted from WebRTC's own `media-source` audio stats.
+    var onAudioLevel: (@MainActor (Float) -> Void)?
+    /// Called when ICE / PeerConnection fails or DataChannel closes unexpectedly after connecting.
+    var onStateError: (@MainActor (String) -> Void)?
 
     init(account: ChatGPTAccount) {
         self.account = account
@@ -100,25 +238,71 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
             targetWidth: Self.targetVideoWidth
         )
         renderer = SkydiveRenderer(targetWidth: Self.targetVideoWidth, height: viewport.height)
+        KairosLog.info(.webrtc, source: "SkydiveWebRTC", "Starting WebRTC connect", metadata: [
+            "viewport": "\(viewport.width)x\(viewport.height)"
+        ])
 
-        let rtcAudio = RTCAudioSession.sharedInstance()
-        rtcAudio.useManualAudio = true
-        rtcAudio.isAudioEnabled = false
-        let rtcConfig = RTCAudioSessionConfiguration.webRTC()
-        rtcConfig.categoryOptions.formUnion([.mixWithOthers, .defaultToSpeaker])
-        RTCAudioSessionConfiguration.setWebRTC(rtcConfig)
+        configureRTCAudioSession(activate: true, enableAudio: false)
 
         let config = RTCConfiguration()
         config.sdpSemantics = .unifiedPlan
         let factory = Self.factory
         let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
-        guard let pc = factory.peerConnection(with: config, constraints: constraints, delegate: nil) else { throw Failure.peer }
+
+        let pcDelegate = PeerEvents()
+        pcDelegate.onICEState = { [weak self] state in
+            let name = PeerEvents.name(state)
+            KairosLog.info(.webrtc, source: "SkydiveWebRTC", "ICE state -> \(name)")
+            if state == .failed || state == .closed {
+                Task { @MainActor [weak self] in
+                    guard let self, self.sending else { return }
+                    KairosLog.error(.webrtc, source: "SkydiveWebRTC", "ICE failed/closed during active session: \(name)")
+                    self.onStateError?("WebRTC ICE 连接中断（\(name)）")
+                }
+            }
+        }
+        pcDelegate.onConnectionState = { [weak self] state in
+            let name = PeerEvents.name(state)
+            KairosLog.info(.webrtc, source: "SkydiveWebRTC", "PeerConnection state -> \(name)")
+            if state == .failed {
+                Task { @MainActor [weak self] in
+                    guard let self, self.sending else { return }
+                    KairosLog.error(.webrtc, source: "SkydiveWebRTC", "PeerConnection failed")
+                    self.onStateError?("WebRTC 连接失败，请检查代理或网络")
+                }
+            }
+        }
+        pcDelegate.onGatheringState = { state in
+            KairosLog.debug(.webrtc, source: "SkydiveWebRTC", "ICE gathering -> \(PeerEvents.name(state))")
+        }
+        pcDelegate.onRemoteAudioTrack = { trackID in
+            KairosLog.info(.audio, source: "SkydiveWebRTC", "Remote audio track attached & enabled", metadata: ["trackId": trackID])
+        }
+        peerEvents = pcDelegate
+
+        guard let pc = factory.peerConnection(with: config, constraints: constraints, delegate: pcDelegate) else {
+            KairosLog.error(.webrtc, source: "SkydiveWebRTC", "Failed to create RTCPeerConnection")
+            throw Failure.peer
+        }
         peer = pc
 
-        let mic = factory.audioTrack(withTrackId: "mic")
+        let audioConstraints = RTCMediaConstraints(
+            mandatoryConstraints: nil,
+            optionalConstraints: [
+                "googEchoCancellation": "true",
+                "googAutoGainControl": "true",
+                "googNoiseSuppression": "true",
+                "googHighpassFilter": "true"
+            ]
+        )
+        let audioSource = factory.audioSource(with: audioConstraints)
+        let mic = factory.audioTrack(with: audioSource, trackId: "mic")
         mic.isEnabled = false
         microphone = mic
-        guard pc.add(mic, streamIds: ["kairos"]) != nil else { throw Failure.microphone }
+        guard pc.add(mic, streamIds: ["kairos"]) != nil else {
+            KairosLog.error(.audio, source: "SkydiveWebRTC", "Failed to attach microphone track")
+            throw Failure.microphone
+        }
 
         let video = factory.videoSource(forScreenCast: true)
         source = video
@@ -126,26 +310,69 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
         let track = factory.videoTrack(with: video, trackId: "screen")
         let send = RTCRtpTransceiverInit()
         send.direction = .sendOnly
-        guard let screen = pc.addTransceiver(with: track, init: send) else { throw Failure.screen }
+        guard let screen = pc.addTransceiver(with: track, init: send) else {
+            KairosLog.error(.webrtc, source: "SkydiveWebRTC", "Failed to add screen transceiver")
+            throw Failure.screen
+        }
 
         let dc = RTCDataChannelConfiguration()
         dc.isNegotiated = true; dc.channelId = 0; dc.isOrdered = true
-        guard let data = pc.dataChannel(forLabel: "", configuration: dc) else { throw Failure.channel }
+        guard let data = pc.dataChannel(forLabel: "", configuration: dc) else {
+            KairosLog.error(.webrtc, source: "SkydiveWebRTC", "Failed to create DataChannel 0")
+            throw Failure.channel
+        }
         let listener = ChannelEvents()
+        listener.onStateChange = { [weak self] state in
+            let name = PeerEvents.name(state)
+            KairosLog.info(.webrtc, source: "SkydiveWebRTC", "DataChannel 0 state -> \(name)")
+            if state == .closed {
+                Task { @MainActor [weak self] in
+                    guard let self, self.sending else { return }
+                    self.onStateError?("Skydive 指令通道已关闭")
+                }
+            }
+        }
         events = listener; channel = data; data.delegate = listener
 
         let offer = try await pc.offer(for: constraints)
         try Task.checkCancellation()
         try await pc.setLocalDescription(offer)
-        for _ in 0..<60 where pc.iceGatheringState != .complete { try await Task.sleep(for: .milliseconds(50)) }
+        KairosLog.debug(.webrtc, source: "SkydiveWebRTC", "Local SDP offer set, gathering ICE candidates")
+        for _ in 0..<60 where pc.iceGatheringState != .complete {
+            try await Task.sleep(for: .milliseconds(50))
+        }
         try Task.checkCancellation()
-        let answer = try await account.answer(pc.localDescription?.sdp ?? offer.sdp,
-                                              width: viewport.width, height: viewport.height)
+        let offerSDP = pc.localDescription?.sdp ?? offer.sdp
+        let answer = try await account.answer(offerSDP, width: viewport.width, height: viewport.height)
         try Task.checkCancellation()
         try await pc.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: answer))
-        for _ in 0..<150 where data.readyState != .open { try await Task.sleep(for: .milliseconds(100)) }
+        KairosLog.info(.webrtc, source: "SkydiveWebRTC", "Remote SDP answer applied, waiting for DataChannel 0 open")
+
+        for _ in 0..<150 where data.readyState != .open {
+            if pc.iceConnectionState == .failed || pc.connectionState == .failed {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
         try Task.checkCancellation()
-        guard data.readyState == .open else { await disconnect(); throw Failure.channelTimeout }
+        guard data.readyState == .open else {
+            let iceName = PeerEvents.name(pc.iceConnectionState)
+            KairosLog.error(.webrtc, source: "SkydiveWebRTC", "DataChannel 0 failed to open", metadata: [
+                "dcState": PeerEvents.name(data.readyState),
+                "iceState": iceName,
+                "pcState": PeerEvents.name(pc.connectionState)
+            ])
+            await disconnect()
+            throw Failure.channelTimeout(iceState: iceName)
+        }
+
+        // Ensure all remote audio tracks are enabled for speaker playback.
+        for receiver in pc.receivers {
+            if let audioTrack = receiver.track as? RTCAudioTrack {
+                audioTrack.isEnabled = true
+                KairosLog.info(.audio, source: "SkydiveWebRTC", "Verified remote audio receiver enabled", metadata: ["trackId": audioTrack.trackId])
+            }
+        }
 
         // Text on screen matters more than motion: keep resolution, drop frame rate under load.
         let parameters = screen.sender.parameters
@@ -154,26 +381,57 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
 
         let sink = incomingSink
         forward = Task { for await message in listener.stream { sink.yield(message) } }
-        rtcAudio.isAudioEnabled = true
+
+        // Explicitly activate RTCAudioSession under lock and enable audio unit + mic track.
+        configureRTCAudioSession(activate: true, enableAudio: true)
         mic.isEnabled = microphoneRequestedEnabled
         sending = true
+        connectedAt = Date()
+        loggedFirstAudioTx = false
+        loggedFirstAudioRx = false
+        warnedNoAudioTx = false
+        totalPushedFrames = 0
+        pushedFramesSinceLastLog = 0
+        lastVideoLogAt = Date()
+        lastStatsLogAt = Date()
+
+        KairosLog.info(.webrtc, source: "SkydiveWebRTC", "Skydive WebRTC fully connected", metadata: [
+            "micEnabled": "\(mic.isEnabled)",
+            "iceState": PeerEvents.name(pc.iceConnectionState),
+            "route": currentAudioRouteSummary()
+        ])
+        startStatsPolling(pc)
     }
 
     func disconnect() async {
         sending = false
+        statsTask?.cancel(); statsTask = nil
         forward?.cancel(); forward = nil
+        events?.onStateChange = nil
         events?.finish(); events = nil
         channel?.delegate = nil; channel?.close(); channel = nil
         microphone?.isEnabled = false; microphone = nil
-        peer?.close(); peer = nil
+        peer?.delegate = nil; peer?.close(); peer = nil
+        peerEvents = nil
         source = nil; capturer = nil; renderer = nil
-        RTCAudioSession.sharedInstance().isAudioEnabled = false
+        connectedAt = nil
+        onAudioLevel?(0)
+
+        let rtcAudio = RTCAudioSession.sharedInstance()
+        rtcAudio.lockForConfiguration()
+        rtcAudio.isAudioEnabled = false
+        try? rtcAudio.setActive(false)
+        rtcAudio.unlockForConfiguration()
     }
 
     // MARK: Outgoing
 
     func sendDataChannelMessage(_ data: Data) async throws {
         guard let channel, channel.readyState == .open else { throw Failure.notConnected }
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let type = obj["type"] as? String {
+            KairosLog.debug(.webrtc, source: "SkydiveWebRTC", "DC send -> \(type)", metadata: ["bytes": "\(data.count)"])
+        }
         guard channel.sendData(RTCDataBuffer(data: data, isBinary: false)) else { throw Failure.notConnected }
     }
 
@@ -192,6 +450,25 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
         let frame = RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: prepared.buffer), rotation: ._0,
                                   timeStampNs: Int64(ProcessInfo.processInfo.systemUptime * 1e9))
         source.capturer(capturer, didCapture: frame)
+
+        totalPushedFrames += 1
+        pushedFramesSinceLastLog += 1
+        let now = Date()
+        if totalPushedFrames == 1 {
+            KairosLog.info(.webrtc, source: "SkydiveWebRTC", "First screen frame pushed", metadata: [
+                "resolution": "\(prepared.width)x\(prepared.height)"
+            ])
+            lastVideoLogAt = now
+        } else if now.timeIntervalSince(lastVideoLogAt) >= 5.0 {
+            let fps = Double(pushedFramesSinceLastLog) / now.timeIntervalSince(lastVideoLogAt)
+            KairosLog.debug(.webrtc, source: "SkydiveWebRTC", "Screen video stream active", metadata: [
+                "fps": String(format: "%.1f", fps),
+                "resolution": "\(prepared.width)x\(prepared.height)",
+                "totalFrames": "\(totalPushedFrames)"
+            ])
+            pushedFramesSinceLastLog = 0
+            lastVideoLogAt = now
+        }
     }
 
     /// The mic reaches Skydive through WebRTC's own capture (`microphone` track), which applies
@@ -203,6 +480,9 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
         let scaled = SkydiveRenderer.scaledToWidth(sourceWidth: width, sourceHeight: height, targetWidth: Self.targetVideoWidth)
         guard scaled != viewport else { return }
         viewport = scaled
+        KairosLog.info(.webrtc, source: "SkydiveWebRTC", "Video viewport resized", metadata: [
+            "viewport": "\(scaled.width)x\(scaled.height)"
+        ])
         await renderer?.resize(width: scaled.width, height: scaled.height)
     }
 
@@ -210,5 +490,130 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
     func setMicrophoneEnabled(_ enabled: Bool) {
         microphoneRequestedEnabled = enabled
         microphone?.isEnabled = enabled && sending
+        if !enabled { onAudioLevel?(0) }
+        KairosLog.info(.audio, source: "SkydiveWebRTC", enabled ? "Microphone unmuted" : "Microphone muted")
+    }
+
+    // MARK: - Private Audio & Stats Helpers
+
+    private func configureRTCAudioSession(activate: Bool, enableAudio: Bool) {
+        let rtcAudio = RTCAudioSession.sharedInstance()
+        rtcAudio.useManualAudio = true
+        rtcAudio.lockForConfiguration()
+        defer { rtcAudio.unlockForConfiguration() }
+        do {
+            let rtcConfig = RTCAudioSessionConfiguration.webRTC()
+            rtcConfig.category = AVAudioSession.Category.playAndRecord.rawValue
+            rtcConfig.mode = AVAudioSession.Mode.voiceChat.rawValue
+            #if os(iOS)
+            rtcConfig.categoryOptions = [.allowBluetoothHFP, .defaultToSpeaker, .mixWithOthers]
+            #endif
+            RTCAudioSessionConfiguration.setWebRTC(rtcConfig)
+            try rtcAudio.setConfiguration(rtcConfig, active: activate)
+            rtcAudio.isAudioEnabled = enableAudio
+            KairosLog.info(.audio, source: "SkydiveWebRTC", "RTCAudioSession configured", metadata: [
+                "active": "\(activate)",
+                "audioEnabled": "\(enableAudio)",
+                "route": currentAudioRouteSummary()
+            ])
+        } catch {
+            KairosLog.error(.audio, source: "SkydiveWebRTC", "RTCAudioSession error: \(error.localizedDescription)")
+        }
+    }
+
+    private func currentAudioRouteSummary() -> String {
+        #if os(iOS)
+        let route = AVAudioSession.sharedInstance().currentRoute
+        let inputs = route.inputs.map { $0.portType.rawValue }.joined(separator: ",")
+        let outputs = route.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+        return "in=[\(inputs)] out=[\(outputs)]"
+        #else
+        return "macOS"
+        #endif
+    }
+
+    private func startStatsPolling(_ pc: RTCPeerConnection) {
+        statsTask?.cancel()
+        statsTask = Task { [weak self, weak pc] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard let self, let pc, self.sending else { return }
+                let report = await withCheckedContinuation { continuation in
+                    pc.statistics { statsReport in
+                        continuation.resume(returning: statsReport)
+                    }
+                }
+                guard !Task.isCancelled, self.sending else { return }
+                self.processStats(report)
+            }
+        }
+    }
+
+    private func processStats(_ report: RTCStatisticsReport) {
+        var rawMicLevel: Double = 0
+        var audioTxBytes: Int64 = 0
+        var audioRxBytes: Int64 = 0
+        var videoTxFrames: Int64 = 0
+
+        for stat in report.statistics.values {
+            let kind = stat.values["kind"] as? String ?? stat.values["mediaType"] as? String
+            switch stat.type {
+            case "media-source" where kind == "audio":
+                if let level = (stat.values["audioLevel"] as? NSNumber)?.doubleValue {
+                    rawMicLevel = max(rawMicLevel, level)
+                }
+            case "outbound-rtp" where kind == "audio":
+                if let bytes = (stat.values["bytesSent"] as? NSNumber)?.int64Value {
+                    audioTxBytes += bytes
+                }
+            case "inbound-rtp" where kind == "audio":
+                if let bytes = (stat.values["bytesReceived"] as? NSNumber)?.int64Value {
+                    audioRxBytes += bytes
+                }
+            case "outbound-rtp" where kind == "video":
+                if let frames = (stat.values["framesSent"] as? NSNumber)?.int64Value {
+                    videoTxFrames += frames
+                }
+            default:
+                break
+            }
+        }
+
+        // Convert WebRTC linear audioLevel [0, 1] into a smooth perceptual meter for the orb & waveform.
+        let level: Float = microphoneRequestedEnabled ? min(1, Float(sqrt(max(0, rawMicLevel)) * 1.45)) : 0
+        onAudioLevel?(level)
+
+        if audioTxBytes > 0 && !loggedFirstAudioTx {
+            loggedFirstAudioTx = true
+            KairosLog.info(.audio, source: "SkydiveWebRTC", "Audio uplink confirmed (mic RTP flowing)", metadata: [
+                "txBytes": "\(audioTxBytes)"
+            ])
+        }
+        if audioRxBytes > 0 && !loggedFirstAudioRx {
+            loggedFirstAudioRx = true
+            KairosLog.info(.audio, source: "SkydiveWebRTC", "Remote audio downlink confirmed (AI voice RTP flowing)", metadata: [
+                "rxBytes": "\(audioRxBytes)"
+            ])
+        }
+
+        let now = Date()
+        if !warnedNoAudioTx, microphoneRequestedEnabled, audioTxBytes == 0,
+           let connectedAt, now.timeIntervalSince(connectedAt) >= 4.0 {
+            warnedNoAudioTx = true
+            KairosLog.warn(.audio, source: "SkydiveWebRTC", "No mic audio bytes sent 4s after connect", metadata: [
+                "route": currentAudioRouteSummary(),
+                "rtcAudioEnabled": "\(RTCAudioSession.sharedInstance().isAudioEnabled)"
+            ])
+        }
+
+        if now.timeIntervalSince(lastStatsLogAt) >= 5.0 {
+            lastStatsLogAt = now
+            KairosLog.debug(.webrtc, source: "SkydiveWebRTC", "RTP telemetry", metadata: [
+                "audioTxBytes": "\(audioTxBytes)",
+                "audioRxBytes": "\(audioRxBytes)",
+                "videoTxFrames": "\(videoTxFrames)",
+                "micLevel": String(format: "%.2f", level)
+            ])
+        }
     }
 }

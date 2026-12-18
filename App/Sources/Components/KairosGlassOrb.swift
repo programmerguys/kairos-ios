@@ -92,7 +92,7 @@ public struct KairosGlassOrb: View {
 
     private var audioRippleScale: CGFloat {
         guard isListeningActive && !reduceMotion else { return 1.0 }
-        return 1.0 + CGFloat(min(max(audioLevel, 0), 1)) * 0.055
+        return 1.0 + CGFloat(min(max(audioLevel, 0), 1)) * 0.12
     }
 
     public var body: some View {
