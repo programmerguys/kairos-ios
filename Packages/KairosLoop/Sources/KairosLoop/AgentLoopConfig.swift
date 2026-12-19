@@ -32,7 +32,7 @@ public struct AgentLoopConfig: Sendable {
         outcomePause: TimeInterval = 1.2,
         correctionWindow: TimeInterval = 5,
         glanceFreshness: TimeInterval = 0.7,
-        settling: any ScreenSettling = ElementListSettling(),
+        settling: any ScreenSettling = PixelDiffScreenSettling(),
         startsWhileSpeaking: Bool = true,
         earlyLookLifetime: TimeInterval = 2,
         maxTapsTogether: Int = 8,

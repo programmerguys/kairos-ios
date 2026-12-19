@@ -7,6 +7,7 @@ import Foundation
 /// Coordinates are fractions of the full screenshot in its current orientation, in [0, 1).
 public enum PhoneAction: Codable, Sendable, Equatable {
     case tap(x: Double, y: Double)
+    case longPress(x: Double, y: Double, duration: Double)
     case swipe(fromX: Double, fromY: Double, toX: Double, toY: Double, duration: Double)
     /// Printable US-ASCII only, 1...32 characters. No implicit Return.
     case typeText(String)
@@ -16,15 +17,17 @@ public enum PhoneAction: Codable, Sendable, Equatable {
 
 extension PhoneAction {
     public var isInput: Bool {
-        switch self { case .tap, .swipe, .typeText: true; case .wait, .finish: false }
+        switch self { case .tap, .longPress, .swipe, .typeText: true; case .wait, .finish: false }
     }
     public var kind: String {
-        switch self { case .tap: "tap"; case .swipe: "swipe"; case .typeText: "typeText"; case .wait: "wait"; case .finish: "finish" }
+        switch self { case .tap: "tap"; case .longPress: "longPress"; case .swipe: "swipe"; case .typeText: "typeText"; case .wait: "wait"; case .finish: "finish" }
     }
     public var inputValidationError: String? {
         func point(_ x: Double, _ y: Double) -> Bool { x.isFinite && y.isFinite && (0..<1).contains(x) && (0..<1).contains(y) }
         switch self {
         case let .tap(x, y): return point(x, y) ? nil : "invalidTap"
+        case let .longPress(x, y, duration):
+            return point(x, y) && duration.isFinite && (0.3...3.0).contains(duration) ? nil : "invalidLongPress"
         case let .swipe(x, y, endX, endY, duration):
             return point(x, y) && point(endX, endY) && (x != endX || y != endY) && duration.isFinite && (0.2...1).contains(duration) ? nil : "invalidSwipe"
         case let .typeText(text):

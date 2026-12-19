@@ -78,12 +78,15 @@ public struct SkydiveCommandDecoder: Sendable {
                 ?? ((command["ms"] as? Double ?? 250) / 1000.0)
             return .wait(seconds: max(0, seconds))
 
-        case "computer.inspect", "computer.label":
+        case "computer.inspect", "computer.label", "computer.clear", "computer.rect":
             return nil
 
         case "computer.hotkey":
             if (command["name"] as? String)?.lowercased() == "spotlight" {
-                return .swipe(.down)
+                let midX = (Double(width) * 0.5).rounded()
+                let fromY = min(Double(max(0, height - 1)), (Double(height) * 0.30).rounded())
+                let toY = min(Double(max(0, height - 1)), (Double(height) * 0.77).rounded())
+                return .drag(fromX: midX, fromY: fromY, toX: midX, toY: toY, duration: 0.35)
             }
             throw LiveBrainError.unsupportedCommand("Unsupported computer.hotkey")
 
@@ -101,14 +104,30 @@ public struct SkydiveCommandDecoder: Sendable {
             guard let x, let y else {
                 throw LiveBrainError.unsupportedCommand("Click missing coordinates")
             }
+            let button = (command["button"] as? String)?.lowercased()
+            if button == "right" || button == "secondary" {
+                return .longPressPoint(x: x.rounded(), y: y.rounded(), duration: 0.65)
+            }
+            let clicks = (command["count"] as? NSNumber)?.intValue
+                ?? (command["clicks"] as? NSNumber)?.intValue
+                ?? 1
+            if clicks >= 2 {
+                return .doubleTapPoint(x: x.rounded(), y: y.rounded())
+            }
             return .tapPoint(x: x.rounded(), y: y.rounded())
 
         case "computer.drag", "computer.hold":
             let from = command["from"] as? [String: Any]
-            guard let startX = try axis(from?["x"], previous: cursorX, limit: width),
-                  let startY = try axis(from?["y"], previous: cursorY, limit: height)
+            guard let startX = try axis(from?["x"] ?? (kind == "computer.hold" ? command["x"] : nil), previous: cursorX, limit: width),
+                  let startY = try axis(from?["y"] ?? (kind == "computer.hold" ? command["y"] : nil), previous: cursorY, limit: height)
             else {
                 throw LiveBrainError.unsupportedCommand("Drag missing start coordinates")
+            }
+            if kind == "computer.hold" && command["to"] == nil {
+                dragStart = (startX, startY)
+                cursorX = startX
+                cursorY = startY
+                return nil
             }
             let end = command["to"] as? [String: Any] ?? command
             if end["x"] == nil && end["y"] == nil {
@@ -125,28 +144,89 @@ public struct SkydiveCommandDecoder: Sendable {
             }
             cursorX = endX
             cursorY = endY
-            return .swipe(direction(fromX: startX, fromY: startY, toX: endX, toY: endY))
+            let rawDuration = (command["duration"] as? NSNumber)?.doubleValue ?? 0.35
+            let duration = min(1.0, max(0.2, rawDuration))
+            if hypot(endX - startX, endY - startY) < 8 {
+                return .longPressPoint(x: startX.rounded(), y: startY.rounded(), duration: max(0.55, duration))
+            }
+            return .drag(fromX: startX.rounded(), fromY: startY.rounded(), toX: endX.rounded(), toY: endY.rounded(), duration: duration)
 
         case "computer.release":
             defer { dragStart = nil }
-            guard let start = dragStart, let x = cursorX, let y = cursorY else { return nil }
-            return .swipe(direction(fromX: start.x, fromY: start.y, toX: x, toY: y))
+            guard let start = dragStart else { return nil }
+            let endX = (try? axis(command["x"], previous: cursorX, limit: width)) ?? cursorX ?? start.x
+            let endY = (try? axis(command["y"], previous: cursorY, limit: height)) ?? cursorY ?? start.y
+            cursorX = endX
+            cursorY = endY
+            if hypot(endX - start.x, endY - start.y) < 8 {
+                return .longPressPoint(x: start.x.rounded(), y: start.y.rounded(), duration: 0.65)
+            }
+            return .drag(fromX: start.x.rounded(), fromY: start.y.rounded(), toX: endX.rounded(), toY: endY.rounded(), duration: 0.35)
 
         case "computer.scroll":
-            let dx = (command["dx"] ?? command["delta_x"]) as? Double ?? 0
-            let dy = (command["dy"] ?? command["delta_y"] ?? command["y"]) as? Double ?? 0
+            let dx = (command["dx"] as? NSNumber)?.doubleValue
+                ?? (command["delta_x"] as? NSNumber)?.doubleValue
+                ?? 0
+            let dy = (command["dy"] as? NSNumber)?.doubleValue
+                ?? (command["delta_y"] as? NSNumber)?.doubleValue
+                ?? 0
+            let anchorX = try axis(command["x"], previous: cursorX, limit: width) ?? (Double(width) * 0.5)
+            let anchorY = try axis(command["y"], previous: cursorY, limit: height) ?? (Double(height) * 0.5)
+            cursorX = anchorX
+            cursorY = anchorY
+            let maxX = Double(max(0, width - 1))
+            let maxY = Double(max(0, height - 1))
             if abs(dx) > abs(dy) {
-                return .swipe(dx < 0 ? .left : .right)
+                let span = min(max(abs(dx), Double(width) * 0.25), Double(width) * 0.6)
+                var fromX = anchorX
+                var toX = dx < 0 ? max(0, fromX - span) : min(maxX, fromX + span)
+                if abs(toX - fromX) < 16 {
+                    fromX = dx < 0 ? min(maxX, span) : max(0, maxX - span)
+                    toX = dx < 0 ? max(0, fromX - span) : min(maxX, fromX + span)
+                }
+                return .drag(fromX: fromX.rounded(), fromY: anchorY.rounded(), toX: toX.rounded(), toY: anchorY.rounded(), duration: 0.35)
             }
             guard dy != 0 else { throw LiveBrainError.unsupportedCommand("Zero scroll delta") }
-            return .swipe(dy < 0 ? .up : .down)
+            let span = min(max(abs(dy), Double(height) * 0.25), Double(height) * 0.6)
+            var fromY = anchorY
+            var toY = dy < 0 ? max(0, fromY - span) : min(maxY, fromY + span)
+            if abs(toY - fromY) < 16 {
+                fromY = dy < 0 ? min(maxY, span) : max(0, maxY - span)
+                toY = dy < 0 ? max(0, fromY - span) : min(maxY, fromY + span)
+            }
+            return .drag(fromX: anchorX.rounded(), fromY: fromY.rounded(), toX: anchorX.rounded(), toY: toY.rounded(), duration: 0.35)
 
         case "computer.text":
             return .type(text: command["text"] as? String ?? "")
 
         case "computer.press":
-            if let key = (command["key"] as? String)?.lowercased(), key == "enter" || key == "return" {
-                return .enter
+            if let rawKey = command["key"] as? String {
+                switch rawKey.lowercased() {
+                case "enter", "return":
+                    return .enter
+                case "backspace":
+                    return .key(.backspace)
+                case "delete", "forwarddelete":
+                    return .key(.delete)
+                case "escape", "esc":
+                    return .key(.escape)
+                case "tab":
+                    return .key(.tab)
+                case "space", " ":
+                    return .key(.space)
+                case "up", "arrowup", "uparrow":
+                    return .key(.up)
+                case "down", "arrowdown", "downarrow":
+                    return .key(.down)
+                case "left", "arrowleft", "leftarrow":
+                    return .key(.left)
+                case "right", "arrowright", "rightarrow":
+                    return .key(.right)
+                default:
+                    if rawKey.count == 1 {
+                        return .type(text: rawKey)
+                    }
+                }
             }
             if let char = command["character"] as? String, !char.isEmpty {
                 return .type(text: char)
@@ -168,7 +248,7 @@ public struct SkydiveCommandDecoder: Sendable {
         guard let result, result.isFinite else {
             throw LiveBrainError.unsupportedCommand("Non-finite coordinate")
         }
-        return min(Double(limit), max(0, result))
+        return min(Double(max(0, limit - 1)), max(0, result))
     }
 
     private func direction(fromX: Double, fromY: Double, toX: Double, toY: Double) -> SwipeDirection {
@@ -425,6 +505,9 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
                             meta["label"] = String(labelText.prefix(120))
                         }
                         KairosLog.debug(.brain, source: "SkydiveBrain", "Acknowledged no-op command: \(commandType)", metadata: meta)
+                        if commandType == "computer.label" {
+                            continuation.yield(.activity)
+                        }
                         immediateReceipts.append(LiveCommandReceipt(commandID: id, succeeded: true, timestampMicros: currentTimestampMicros()))
                     }
                 } catch {

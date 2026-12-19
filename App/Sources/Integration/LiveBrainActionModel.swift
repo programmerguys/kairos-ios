@@ -18,10 +18,24 @@ enum LiveBrainSideEvent: Sendable {
 ///
 /// One session stays connected across turns so the provider keeps its own context (and its own
 /// sliding window). Each request sends the newest frame plus the turn text, then streams the
-/// brain's actions back. A realtime protocol has no uniform "reply finished" marker, so a reply
-/// ends at `done`, or once the brain has gone quiet for `quietGap` after speaking or acting.
-/// That gap is a turn boundary, not a limit: the loop simply looks again and asks again.
+/// brain's actions back. For ChatGPT Skydive, per-command execution outcomes are tracked
+/// individually so `abandonReply()` never overwrites earlier succeeded commands with
+/// `execution_failed`, and once dispatched Skydive actions finish executing, the reply closes
+/// immediately so the loop settles the new frame and sends receipts without wasting `quietGap`.
 actor LiveBrainActionModel: ActionModel {
+    private struct TrackedCommand {
+        let commandID: String
+        let action: Action
+        var outcome: (succeeded: Bool, errorCode: String?)?
+    }
+
+    private struct HeldAction {
+        let commandID: String?
+        let action: Action
+        let modelViewport: (width: Int, height: Int)
+        let at: ContinuousClock.Instant
+    }
+
     nonisolated let name: String
     let brain: any LiveBrainProtocol
     private let sideEvents: @Sendable (LiveBrainSideEvent) -> Void
@@ -34,16 +48,14 @@ actor LiveBrainActionModel: ActionModel {
     private var firstEventAt: Duration?
     private var lastEventAt = ContinuousClock.now
     private var heardAnything = false
-    private var pendingReceipts: [String] = []
-    /// Actions a realtime brain issued between turns (ChatGPT Skydive hears the mic itself and can
-    /// act before Kairos' own transcript closes the utterance). Replayed when the next turn opens
-    /// instead of being dropped; anything older than `heldActionTTL` is discarded as stale.
-    private var heldActions: [(commandID: String?, action: Action, at: ContinuousClock.Instant)] = []
+    private var trackedCommands: [TrackedCommand] = []
+    /// Actions a realtime brain issued between turns, bound to the `modelViewport` active at decode time.
+    private var heldActions: [HeldAction] = []
     private let heldActionTTL: Duration = .seconds(4)
-    private let skydiveIdleTimeout: Duration = .milliseconds(3500)
+    private let skydiveIdleTimeout: Duration = .seconds(6)
     private var tokens = ModalityTokens()
     /// For `.chatgptSkydive`, video frames & model coordinates run at 720px width while `AgentLoop`
-    /// observations use raw capture dimensions; we map `.tapPoint` coordinates back cleanly.
+    /// observations use raw capture dimensions; we map point/drag coordinates back cleanly.
     private var modelViewport = (width: 720, height: 1560)
     private var observationViewport = (width: 720.0, height: 1560.0)
 
@@ -65,12 +77,29 @@ actor LiveBrainActionModel: ActionModel {
         }
     }
 
+    func recordActionOutcome(_ action: Action, succeeded: Bool, errorCode: String?) async {
+        if let idx = trackedCommands.firstIndex(where: { $0.outcome == nil && $0.action == action }) {
+            trackedCommands[idx].outcome = (succeeded, errorCode)
+        } else if let idx = trackedCommands.firstIndex(where: { $0.outcome == nil }) {
+            trackedCommands[idx].outcome = (succeeded, errorCode)
+        }
+        // In Skydive mode, once all dispatched commands in this batch have finished executing,
+        // close the reply immediately so AgentLoop runs PixelDiffScreenSettling and sends the
+        // fresh frame + command receipts without waiting an extra 1.2s quietGap.
+        if brain.providerID == .chatgptSkydive,
+           reply != nil,
+           !trackedCommands.isEmpty,
+           trackedCommands.allSatisfy({ $0.outcome != nil }) {
+            finishReply()
+        }
+    }
+
     func shutdown() async {
         pump?.cancel()
         pump = nil
         reply?.finish()
         reply = nil
-        pendingReceipts.removeAll()
+        trackedCommands.removeAll()
         heldActions.removeAll()
         if connected { await brain.disconnect() }
         connected = false
@@ -119,19 +148,29 @@ actor LiveBrainActionModel: ActionModel {
             if let jpeg = obs.jpeg {
                 try await brain.sendScreenFrame(LiveScreenFrame(jpegData: jpeg, width: target.width, height: target.height, capturedAt: obs.capturedAt))
             }
-            // Acknowledge commands executed in the *previous* AgentLoop batch now that the phone
-            // has acted and the settled post-action frame above has been delivered to the model.
-            if !pendingReceipts.isEmpty {
-                let receipts = pendingReceipts.map { LiveCommandReceipt(commandID: $0, succeeded: true) }
-                pendingReceipts.removeAll()
+            // Acknowledge commands executed in the *previous* AgentLoop batch using each command's
+            // recorded per-command outcome now that the settled post-action frame has been sent.
+            if !trackedCommands.isEmpty {
+                let receipts = trackedCommands.map { item -> LiveCommandReceipt in
+                    let outcome = item.outcome ?? (succeeded: true, errorCode: nil)
+                    return LiveCommandReceipt(
+                        commandID: item.commandID,
+                        succeeded: outcome.succeeded,
+                        errorCode: outcome.errorCode
+                    )
+                }
+                trackedCommands.removeAll()
                 try await brain.sendCommandResults(receipts)
             }
             let fresh = heldActions.filter { ContinuousClock.now - $0.at <= heldActionTTL }
             heldActions.removeAll()
             for held in fresh {
-                if let commandID = held.commandID { pendingReceipts.append(commandID) }
+                let mapped = mappedToObservation(held.action, from: held.modelViewport)
+                if let commandID = held.commandID {
+                    trackedCommands.append(TrackedCommand(commandID: commandID, action: mapped, outcome: nil))
+                }
                 noteActivity()
-                continuation.yield(.action(mappedToObservation(held.action)))
+                continuation.yield(.action(mapped))
             }
             // In WebRTC Skydive mode, voice arrives directly over the WebRTC mic track and
             // DataChannel 0 only accepts computer-profile events (`computer.command.results`).
@@ -151,20 +190,36 @@ actor LiveBrainActionModel: ActionModel {
         return (obsWidth, obsHeight)
     }
 
-    private func mappedToObservation(_ action: Action) -> Action {
+    private func mappedToObservation(_ action: Action, from sourceViewport: (width: Int, height: Int)) -> Action {
         guard brain.providerID == .chatgptSkydive,
-              case .tapPoint(let x, let y) = action,
-              modelViewport.width > 0, modelViewport.height > 0,
+              sourceViewport.width > 0, sourceViewport.height > 0,
               observationViewport.width > 0, observationViewport.height > 0
         else { return action }
-        let scaledX = x * observationViewport.width / Double(modelViewport.width)
-        let scaledY = y * observationViewport.height / Double(modelViewport.height)
-        return .tapPoint(x: scaledX.rounded(), y: scaledY.rounded())
+        let scaleX = observationViewport.width / Double(sourceViewport.width)
+        let scaleY = observationViewport.height / Double(sourceViewport.height)
+        switch action {
+        case .tapPoint(let x, let y):
+            return .tapPoint(x: (x * scaleX).rounded(), y: (y * scaleY).rounded())
+        case .doubleTapPoint(let x, let y):
+            return .doubleTapPoint(x: (x * scaleX).rounded(), y: (y * scaleY).rounded())
+        case .longPressPoint(let x, let y, let duration):
+            return .longPressPoint(x: (x * scaleX).rounded(), y: (y * scaleY).rounded(), duration: duration)
+        case .drag(let fromX, let fromY, let toX, let toY, let duration):
+            return .drag(
+                fromX: (fromX * scaleX).rounded(),
+                fromY: (fromY * scaleY).rounded(),
+                toX: (toX * scaleX).rounded(),
+                toY: (toY * scaleY).rounded(),
+                duration: duration
+            )
+        default:
+            return action
+        }
     }
 
     private func connectIfNeeded(goal: String, width: Int, height: Int) async throws {
         guard !connected else { return }
-        pendingReceipts.removeAll()
+        trackedCommands.removeAll()
         heldActions.removeAll()
         startPump()
         KairosLog.info(.brain, source: "LiveBrain", "Connecting brain: \(name)", metadata: [
@@ -178,13 +233,24 @@ actor LiveBrainActionModel: ActionModel {
     private func abandonReply() async {
         let wasActive = reply != nil
         reply = nil
-        // If AgentLoop cancelled a batch while commands were in-flight (e.g. phone action failed),
-        // reply with `execution_failed` so Skydive can recover instead of stalling or leaking IDs.
-        if wasActive, connected, !pendingReceipts.isEmpty {
-            let receipts = pendingReceipts.map {
-                LiveCommandReceipt(commandID: $0, succeeded: false, errorCode: "execution_failed")
+        // Preserve each already-recorded command outcome (e.g. earlier succeeded actions in a
+        // multi-command batch) and ONLY mark unexecuted/in-flight commands as `execution_failed`.
+        if wasActive, connected, !trackedCommands.isEmpty {
+            let receipts = trackedCommands.map { item -> LiveCommandReceipt in
+                if let outcome = item.outcome {
+                    return LiveCommandReceipt(
+                        commandID: item.commandID,
+                        succeeded: outcome.succeeded,
+                        errorCode: outcome.errorCode
+                    )
+                }
+                return LiveCommandReceipt(
+                    commandID: item.commandID,
+                    succeeded: false,
+                    errorCode: "execution_failed"
+                )
             }
-            pendingReceipts.removeAll()
+            trackedCommands.removeAll()
             try? await brain.sendCommandResults(receipts)
         }
     }
@@ -250,15 +316,20 @@ actor LiveBrainActionModel: ActionModel {
         switch event {
         case .connected, .turnCommitted, .contextItemDeleted:
             break
+        case .activity:
+            lastEventAt = .now
         case .action(let commandID, let action):
             guard reply != nil else {
-                heldActions.append((commandID, action, .now))
+                heldActions.append(HeldAction(commandID: commandID, action: action, modelViewport: modelViewport, at: .now))
                 sideEvents(.unsolicitedAction)
                 return
             }
-            if let commandID { pendingReceipts.append(commandID) }
+            let mapped = mappedToObservation(action, from: modelViewport)
+            if let commandID {
+                trackedCommands.append(TrackedCommand(commandID: commandID, action: mapped, outcome: nil))
+            }
             noteActivity()
-            reply?.yield(.action(mappedToObservation(action)))
+            reply?.yield(.action(mapped))
             if case .done = action { finishReply() }
         case .textDelta(let text):
             noteActivity()
@@ -272,7 +343,7 @@ actor LiveBrainActionModel: ActionModel {
             sideEvents(.usage(usage, costCNY: cost))
         case .disconnected(let reason):
             connected = false
-            pendingReceipts.removeAll()
+            trackedCommands.removeAll()
             heldActions.removeAll()
             sideEvents(.disconnected(reason))
             reply?.finish(throwing: LiveBrainError.transportError(reason))
@@ -289,7 +360,7 @@ actor LiveBrainActionModel: ActionModel {
     private func streamEnded() {
         pump = nil
         connected = false
-        pendingReceipts.removeAll()
+        trackedCommands.removeAll()
         heldActions.removeAll()
         reply?.finish(throwing: LiveBrainError.notConnected)
         reply = nil

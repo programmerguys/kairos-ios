@@ -40,8 +40,12 @@ public enum ActionLine {
         switch action {
         case .tap(let element): "tap \(element)"
         case .tapPoint(let x, let y): "tap_xy \(number(x)) \(number(y))"
+        case .doubleTapPoint(let x, let y): "double_tap_xy \(number(x)) \(number(y))"
+        case .longPressPoint(let x, let y, let duration): "long_press_xy \(number(x)) \(number(y)) \(number(duration))"
+        case .drag(let fromX, let fromY, let toX, let toY, _): "drag \(number(fromX)) \(number(fromY)) \(number(toX)) \(number(toY))"
         case .type(let text): "type \(quote(text))"
         case .enter: "enter"
+        case .key(let special): "key \(special.rawValue)"
         case .swipe(let direction): "swipe \(direction.rawValue)"
         case .home: "home"
         case .open(let app): "open \(quote(app))"

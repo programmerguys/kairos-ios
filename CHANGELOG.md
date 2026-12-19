@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.10] - 2026-12-19
+
+### Fixed
+- **Dynamic active-display `displayID` & `UniversalHidService` touch surface (`_ServiceID`) discovery (`DeviceHubFFI` + `idevice`)**:
+  - `getdisplayinfo` parsing now extracts the active, backlit display's `uniqueId`, real integer `displayID`, `primary` flag, and `currentOrientation` / `nativeOrientation` (no more blind `[2, 1, 0]` guessing or `id.contains("1")` misdetection).
+  - Added `UniversalHidServiceClient::send_touch_on` / `tap_on` targeting the dynamically selected Digitizer (`PrimaryUsagePage == 0x0D`) surface from `list_connected_services()` (preferring the secondary surface on unfolded `LCD-1`, falling back to `257` on single-screen).
+  - Strict upstream `audio -> video` `displayservice` authentication order with the real `displayID` + `300ms` settle + `UniversalHidServiceClient` reconnect and surface enumeration; `HID_AUTH_IDLE_MS = 4500ms` with active-touch guard and explicit error propagation (never silently returning `Ok` on failure).
+  - Exported `dh_set_diagnostic_callback` from `DeviceHubFFI` into `KairosLogStore` so surface enumeration, `displayID`, and `hid_auth_stream` telemetry are directly visible in-app.
+- **Eliminated permanent DVT black-screen lockup on unfolded iPhone Duo (`LCD-1`)**:
+  - CoreDevice `screencaptureservice` capture failures on a secondary display (`LCD-1`) now immediately refresh `active_display` and reconnect CoreDevice instead of permanently falling back to DVT (which only captures the turned-off outer `LCD-0` black frame).
+- **Fixed `DisplayGeometry` / `Screenshot` race and iPhone Duo `landscapeRight` (`2853×2007`) coordinate mapping**:
+  - `run_png_input_probe` now strictly emits `DisplayGeometry` (with native portrait pixel size and real orientation) BEFORE `Screenshot`, and `RemoteSessionOperation` preserves `displayGeometry.orientation` and `displayGeometry.pixelSize` instead of hardcoding `.landscapeLeft`.
+  - Removed the `v0.1.8` `.portrait` override in `DeviceHubPhoneConnection.send(_:)`, ensuring Dock WeChat `(0.949, 0.613)`, center taps, and horizontal swipes map accurately on unfolded `LCD-1`.
+- **Fresh post-action frame guarantee & `PixelDiffScreenSettling`**:
+  - `DeviceHubPhoneConnection.capture` now waits for a frame strictly newer than `lastHIDDispatchedAt` (up to 1.5s), and `PixelDiffScreenSettling` replaces `ElementListSettling` so screen transitions, popups, and dropdown menus settle visually before observation.
+- **Full-scenario Action vocabulary, receipt state machine, and System Prompt SOP**:
+  - Added `.drag(fromX:fromY:toX:toY:duration:)`, `.longPressPoint`, `.doubleTapPoint`, `.key(SpecialKey)` (`backspace`/`delete`/`escape`/`tab`/`space`/arrows), no-op `computer.clear`/`computer.rect`, anchored `computer.scroll` (removed `?? command["y"]` bug), Spotlight `0.5, 0.30 -> 0.5, 0.77` drag, `\n`-splitting + non-ASCII `RecoverableActionError` in `computer.text`, and Spotlight fallback for `Action.open(app:)`.
+  - `LiveBrainActionModel` / `AgentLoop` now track per-command execution outcomes (so `abandonReply()` never overwrites earlier succeeded actions), bind `heldActions` to decode-time `modelViewport`, flush Skydive receipts immediately after action completion + settling, and extend `skydiveIdleTimeout` to `6.0s` (refreshed on `computer.label` and audio).
+  - Upgraded `ChatGPTAccount` System Prompt with full-scenario SOP for popups, dropdowns/`UIMenu`/Pickers, Control/Notification Center edge drags, keyboard dismissal, Chinese pinyin input, and no-change retry.
+
 ## [0.1.9] - 2026-12-19
 
 ### Fixed

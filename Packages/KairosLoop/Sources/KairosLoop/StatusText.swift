@@ -34,9 +34,12 @@ enum TaskFailure: Error, Equatable {
 extension Action {
     var statusLabel: String {
         switch self {
-        case .tap, .tapPoint: "Tapping"
+        case .tap, .tapPoint, .doubleTapPoint: "Tapping"
+        case .longPressPoint: "Pressing"
+        case .drag: "Dragging"
         case .type: "Typing"
         case .enter: "Entering"
+        case .key: "Typing"
         case .swipe: "Scrolling"
         case .home: "Going Home"
         case .open(let app): "Opening \(app)"

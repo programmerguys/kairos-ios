@@ -33,6 +33,11 @@ public enum PhoneInputEvent: Sendable, Equatable {
             try check()
             switch action {
             case let .tap(x, y): try await send(.tap(x: x, y: y))
+            case let .longPress(x, y, duration):
+                try await send(.touch(x: x, y: y, phase: .began))
+                try await sleep(duration)
+                try check()
+                try await send(.touch(x: x, y: y, phase: .ended))
             case let .swipe(x, y, endX, endY, duration):
                 try await send(.touch(x: x, y: y, phase: .began))
                 let steps = 12

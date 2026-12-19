@@ -635,8 +635,8 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     private func schedulePostHIDAudioRecovery() {
         postHIDAudioRecoveryTask?.cancel()
         postHIDAudioRecoveryTask = Task { @MainActor [weak self] in
-            // Slightly longer than DeviceHub's 1.2s on-demand HID-auth idle teardown.
-            try? await Task.sleep(for: .milliseconds(1600))
+            // Slightly longer than DeviceHub's 4.5s on-demand HID-auth idle teardown.
+            try? await Task.sleep(for: .milliseconds(5000))
             guard !Task.isCancelled, let self, self.sessionActive else { return }
             self.skydiveTransport?.notifyHIDBurstCompleted()
         }
@@ -873,7 +873,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
 
     private func buildLoop() {
         let model = makeModel(for: selectedBrainID)
-        let loop = AgentLoop(phone: phone, model: model)
+        let loop = AgentLoop(phone: phone, model: model, config: AgentLoopConfig(settling: PixelDiffScreenSettling()))
         self.loop = loop
         pumps.append(Task { [weak self] in
             for await status in loop.statuses { self?.apply(status) }

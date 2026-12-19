@@ -78,6 +78,7 @@ public enum LiveBrainEvent: Sendable, Equatable {
     case turnCommitted(itemID: String?)
     case contextItemDeleted(itemID: String)
     case usage(tokens: ModalityTokens, costCNYEst: Double)
+    case activity
     case error(String)
 }
 

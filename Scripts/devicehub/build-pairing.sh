@@ -1,7 +1,7 @@
 #!/bin/bash
 # Derived from cell-use / skydive-ios (Scripts/build-glide-pairing.sh), Apache-2.0.
 # Copyright 2026 Raynan Wuyep and cell-use contributors. See Licenses/cell-use-NOTICE.txt.
-# Modified for Kairos (2026-12-18): runs from Scripts/devicehub/ against the repo-root .build/.
+# Modified for Kairos (2026-12-19): runs from Scripts/devicehub/ against the repo-root .build/.
 # Work on a private build copy. Keep DeviceHub's pinned checkout and verification intact.
 set -euo pipefail
 cd "$(dirname "$0")/../../.build/devicehub"
@@ -14,24 +14,94 @@ cp -R Rust/{Cargo.toml,Cargo.lock,DeviceHubFFI} "$out/Rust/"
 cd "$out"
 python3 - <<'PY'
 from pathlib import Path
+
 def patch(path, changes):
     p = Path(path)
     s = p.read_text()
-    for before,after in changes:
-        assert s.count(before)==1, before
-        s = s.replace(before,after)
+    for before, after in changes:
+        assert s.count(before) == 1, f"{path}: expected 1 match for:\n{before[:200]}"
+        s = s.replace(before, after)
     p.write_text(s)
+
+# 1. CoreDevice service version for iOS 27
 patch('Vendor/idevice/idevice/src/services/core_device/mod.rs', [
-('const CORE_SERVICE_VERSION: &str = "443.18";', 'const CORE_SERVICE_VERSION: &str = "651.32";'),
+    ('const CORE_SERVICE_VERSION: &str = "443.18";', 'const CORE_SERVICE_VERSION: &str = "651.32";'),
 ])
+
+# 2. Enable dvt feature for primary-screen fallback if needed
 patch('Rust/DeviceHubFFI/Cargo.toml', [
-('features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "mobile_image_mounter"]',
- 'features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "mobile_image_mounter", "dvt"]'),
+    ('features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "mobile_image_mounter"]',
+     'features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "mobile_image_mounter", "dvt"]'),
 ])
+
+# 3. UniversalHidServiceClient: add send_touch_on / tap_on targeting dynamic _ServiceID
+patch('Vendor/idevice/idevice/src/services/core_device/hid.rs', [
+    ('pub struct UniversalHidServiceClient<R: ReadWrite> {\n    inner: RemoteXpcClient<R>,\n    touch: TouchState,\n    keyboards: BTreeMap<u64, KeyboardState>,\n}',
+     'pub struct UniversalHidServiceClient<R: ReadWrite> {\n    inner: RemoteXpcClient<R>,\n    touch: TouchState,\n    last_touch_service_id: u64,\n    keyboards: BTreeMap<u64, KeyboardState>,\n}'),
+    ('        Ok(Self {\n            inner,\n            touch: TouchState::default(),\n            keyboards: BTreeMap::new(),\n        })',
+     '        Ok(Self {\n            inner,\n            touch: TouchState::default(),\n            last_touch_service_id: DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,\n            keyboards: BTreeMap::new(),\n        })'),
+    ('        Self {\n            inner,\n            touch: TouchState::default(),\n            keyboards: BTreeMap::new(),\n        }',
+     '        Self {\n            inner,\n            touch: TouchState::default(),\n            last_touch_service_id: DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,\n            keyboards: BTreeMap::new(),\n        }'),
+    ('''    pub async fn send_touch(
+        &mut self,
+        event: TouchEvent,
+        timestamp: Option<u64>,
+    ) -> Result<(), HidError> {
+        let mut next = self.touch;
+        let sample = next.transition(event)?;
+        self.send_report(
+            DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
+            build_touchscreen_report(sample.state, sample.point, timestamp),
+        )
+        .await?;
+        self.touch = next;
+        Ok(())
+    }''',
+     '''    pub async fn send_touch_on(
+        &mut self,
+        service_id: u64,
+        event: TouchEvent,
+        timestamp: Option<u64>,
+    ) -> Result<(), HidError> {
+        let mut next = self.touch;
+        let sample = next.transition(event)?;
+        self.send_report(
+            service_id,
+            build_touchscreen_report(sample.state, sample.point, timestamp),
+        )
+        .await?;
+        self.touch = next;
+        self.last_touch_service_id = service_id;
+        Ok(())
+    }
+
+    pub async fn send_touch(
+        &mut self,
+        event: TouchEvent,
+        timestamp: Option<u64>,
+    ) -> Result<(), HidError> {
+        let service_id = match event {
+            TouchEvent::Cancel => self.last_touch_service_id,
+            _ => DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
+        };
+        self.send_touch_on(service_id, event, timestamp).await
+    }
+
+    pub async fn tap_on(&mut self, service_id: u64, x: u16, y: u16) -> Result<(), HidError> {
+        let point = TouchPoint::new(x, y);
+        self.send_touch_on(service_id, TouchEvent::Down(point), None).await?;
+        crate::time::sleep(std::time::Duration::from_millis(50)).await;
+        self.send_touch_on(service_id, TouchEvent::Up(point), None).await
+    }'''),
+])
+
+# 4. PairableHost: pre-generate 6-digit PIN before M2
 patch('Vendor/idevice/idevice/src/remote_pairing/responder.rs', [
-('    inner: R,\n    host_info: PairableHostInfo,','    inner: R,\n    pending_code: Option<Zeroizing<String>>,\n    host_info: PairableHostInfo,'),
-('            sequence_number: 0,','            pending_code: None,\n            sequence_number: 0,'),
-('    pub fn new(inner: R, host_info: PairableHostInfo) -> Self {','''    pub fn new_code() -> Zeroizing<String> {
+    ('    inner: R,\n    host_info: PairableHostInfo,',
+     '    inner: R,\n    pending_code: Option<Zeroizing<String>>,\n    host_info: PairableHostInfo,'),
+    ('            sequence_number: 0,',
+     '            pending_code: None,\n            sequence_number: 0,'),
+    ('    pub fn new(inner: R, host_info: PairableHostInfo) -> Self {', '''    pub fn new_code() -> Zeroizing<String> {
         Zeroizing::new(format!("{:06}", rand::rng().random_range(0..1_000_000)))
     }
 
@@ -41,20 +111,140 @@ patch('Vendor/idevice/idevice/src/remote_pairing/responder.rs', [
     }
 
     pub fn new(inner: R, host_info: PairableHostInfo) -> Self {'''),
-('let pin = format!("{:06}", rand::rng().random_range(0..1_000_000));','let pin = self.pending_code.take().unwrap_or_else(Self::new_code);'),
-('deliver_pin_before_m2(pin, pin_callback,','deliver_pin_before_m2(pin.to_string(), pin_callback,')])
-patch('Rust/DeviceHubFFI/src/protocol.rs',[
-('    let deadline = tokio::time::sleep(Duration::from_secs(120));\n    tokio::pin!(deadline);\n',''),
-("                _ = &mut deadline => break 'probe Ok(()),\n",""),
-('            tokio::time::sleep(Duration::from_secs(1)).await;\n            Ok::<(), PublicFailure>(())','            tokio::time::sleep(Duration::from_millis(65)).await;\n            Ok::<(), PublicFailure>(())'),
-('                     ControlCommand::ReleaseAllInput)','''                     ControlCommand::HardwareButton(crate::model::HardwareButtonIntent {
-                         button: DhHardwareButton::Home, phase: DhButtonPhase::Tap
-                     }) | ControlCommand::ReleaseAllInput)'''),
-('    let screenshot = stage(\n        SCREENSHOT_TIMEOUT,','''    let active_display_id = query_active_display_unique_id(provider, handshake).await;
-    read_probe_frame(&mut screenshot_client, active_display_id.as_deref(), emitter).await
+    ('let pin = format!("{:06}", rand::rng().random_range(0..1_000_000));',
+     'let pin = self.pending_code.take().unwrap_or_else(Self::new_code);'),
+    ('deliver_pin_before_m2(pin, pin_callback,',
+     'deliver_pin_before_m2(pin.to_string(), pin_callback,'),
+])
+
+# 5. FFI diagnostic log callback exported to Swift (KairosLogStore)
+patch('Rust/DeviceHubFFI/include/device_hub_ffi.h', [
+    ('#ifdef __cplusplus\n} // extern "C"\n#endif\n\n#endif // DEVICE_HUB_FFI_H', '''typedef void (*DhDiagnosticCallback)(uint8_t level, const char *message);
+void dh_set_diagnostic_callback(DhDiagnosticCallback callback);
+
+#ifdef __cplusplus
+} // extern "C"
+#endif
+
+#endif // DEVICE_HUB_FFI_H'''),
+])
+
+patch('Rust/DeviceHubFFI/src/lib.rs', [
+    ('pub extern "C" fn dh_ffi_idevice_revision() -> *const c_char {\n    c_string_pointer(IDEVICE_REVISION)\n}',
+     '''pub extern "C" fn dh_ffi_idevice_revision() -> *const c_char {
+    c_string_pointer(IDEVICE_REVISION)
 }
 
-fn pick_active_display_unique_id(value: &plist::Value) -> Option<String> {
+pub type DhDiagnosticCallback = extern "C" fn(level: u8, message: *const c_char);
+
+static DIAGNOSTIC_CALLBACK: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dh_set_diagnostic_callback(callback: Option<DhDiagnosticCallback>) {
+    let ptr = match callback {
+        Some(cb) => cb as *mut std::ffi::c_void,
+        None => std::ptr::null_mut(),
+    };
+    DIAGNOSTIC_CALLBACK.store(ptr, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn emit_diagnostic(level: u8, message: &str) {
+    eprintln!("devicehub.rust {message}");
+    let ptr = DIAGNOSTIC_CALLBACK.load(std::sync::atomic::Ordering::SeqCst);
+    if ptr.is_null() {
+        return;
+    }
+    if let Ok(cstr) = std::ffi::CString::new(message.replace('\\0', " ")) {
+        let cb: DhDiagnosticCallback = unsafe { std::mem::transmute(ptr) };
+        cb(level, cstr.as_ptr());
+    }
+}'''),
+])
+
+# 6. Protocol patches:
+# - Dynamic ActiveDisplayInfo (uniqueId, integer displayID, primary, currentOrientation, nativeOrientation)
+# - Dynamic UniversalHidServiceClient surface selection (_ServiceID) after audio->video + 300ms + reconnect
+# - HID_AUTH_IDLE_MS = 4500ms, never tear down while touch_active, explicit error on ensure_active failure
+# - Never permanently fall back to DVT black frames on unfolded secondary display (LCD-1)
+# - Emit DisplayGeometry BEFORE Screenshot with native portrait pixel size + real orientation
+patch('Rust/DeviceHubFFI/src/protocol.rs', [
+    ('    let deadline = tokio::time::sleep(Duration::from_secs(120));\n    tokio::pin!(deadline);\n', ''),
+    ("                _ = &mut deadline => break 'probe Ok(()),\n", ""),
+    ('            tokio::time::sleep(Duration::from_secs(1)).await;\n            Ok::<(), PublicFailure>(())',
+     '            tokio::time::sleep(Duration::from_millis(65)).await;\n            Ok::<(), PublicFailure>(())'),
+    ('                     ControlCommand::ReleaseAllInput)',
+     '''                     ControlCommand::HardwareButton(crate::model::HardwareButtonIntent {
+                         button: DhHardwareButton::Home, phase: DhButtonPhase::Tap
+                     }) | ControlCommand::ReleaseAllInput)'''),
+    ('    let screenshot = stage(\n        SCREENSHOT_TIMEOUT,',
+     '''    let active_display = query_active_display_info(provider, handshake).await;
+    let (screenshot, dimensions) = read_probe_frame(
+        &mut screenshot_client,
+        active_display.as_ref().map(|d| d.unique_id.as_str()),
+    ).await?;
+    emitter.screenshot(screenshot, dimensions)?;
+    Ok(dimensions)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveDisplayInfo {
+    unique_id: String,
+    display_id: Option<i64>,
+    primary: bool,
+    current_orientation: Option<DhOrientation>,
+    native_orientation: Option<DhOrientation>,
+}
+
+impl ActiveDisplayInfo {
+    fn is_secondary(&self) -> bool {
+        !self.primary || self.unique_id.contains("LCD-1")
+    }
+}
+
+fn parse_display_orientation(value: Option<&plist::Value>) -> Option<DhOrientation> {
+    match value? {
+        plist::Value::String(s) => {
+            let lower = s.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "rot0" | "0" | "portrait" | "up" => Some(DhOrientation::Portrait),
+                "rot90" | "90" | "landscaperight" | "landscape_right" | "right" => Some(DhOrientation::LandscapeRight),
+                "rot180" | "180" | "portraitupsidedown" | "portrait_upside_down" | "down" => Some(DhOrientation::PortraitUpsideDown),
+                "rot270" | "270" | "landscapeleft" | "landscape_left" | "left" => Some(DhOrientation::LandscapeLeft),
+                _ => None,
+            }
+        }
+        plist::Value::Integer(n) => match n.as_signed() {
+            Some(0) | Some(1) => Some(DhOrientation::Portrait),
+            Some(90) | Some(4) => Some(DhOrientation::LandscapeRight),
+            Some(180) | Some(2) => Some(DhOrientation::PortraitUpsideDown),
+            Some(270) | Some(3) => Some(DhOrientation::LandscapeLeft),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_display_id_field(dict: &plist::Dictionary) -> Option<i64> {
+    for key in ["displayID", "displayId", "id", "displayNumber", "displayIndex"] {
+        if let Some(val) = dict.get(key) {
+            if let Some(n) = val.as_signed_integer() {
+                return Some(n);
+            }
+            if let Some(u) = val.as_unsigned_integer() {
+                return i64::try_from(u).ok();
+            }
+            if let Some(s) = val.as_string() {
+                if let Ok(parsed) = s.trim().parse::<i64>() {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pick_active_display_info(value: &plist::Value) -> (Option<ActiveDisplayInfo>, String) {
     fn find_displays(v: &plist::Value) -> Option<&[plist::Value]> {
         let dict = v.as_dictionary()?;
         if let Some(arr) = dict.get("displays").and_then(|d| d.as_array()) {
@@ -73,10 +263,14 @@ fn pick_active_display_unique_id(value: &plist::Value) -> Option<String> {
         None
     }
 
-    let displays = find_displays(value)?;
-    let mut best_active: Option<String> = None;
-    let mut best_lit: Option<String> = None;
-    let mut best_primary: Option<String> = None;
+    let Some(displays) = find_displays(value) else {
+        return (None, "displays=none".into());
+    };
+    let mut best_active_lit: Option<ActiveDisplayInfo> = None;
+    let mut best_active: Option<ActiveDisplayInfo> = None;
+    let mut best_lit: Option<ActiveDisplayInfo> = None;
+    let mut best_primary: Option<ActiveDisplayInfo> = None;
+    let mut summaries: Vec<String> = Vec::new();
 
     for entry in displays {
         let Some(dict) = entry.as_dictionary() else { continue };
@@ -89,6 +283,7 @@ fn pick_active_display_unique_id(value: &plist::Value) -> Option<String> {
             .map(|s| s.to_string());
         let Some(uid) = uid else { continue };
 
+        let display_id = parse_display_id_field(dict);
         let active = dict
             .get("active")
             .or_else(|| dict.get("isActive"))
@@ -108,37 +303,133 @@ fn pick_active_display_unique_id(value: &plist::Value) -> Option<String> {
             Some(plist::Value::Boolean(b)) => *b,
             _ => false,
         };
+        let current_orientation = parse_display_orientation(
+            dict.get("currentOrientation").or_else(|| dict.get("orientation")),
+        );
+        let native_orientation = parse_display_orientation(dict.get("nativeOrientation"));
 
-        if active && backlight_on {
-            return Some(uid);
+        summaries.push(format!(
+            "{{uid={},id={:?},pri={},act={},lit={},ori={:?},nat={:?}}}",
+            uid, display_id, primary, active, backlight_on, current_orientation, native_orientation
+        ));
+
+        let info = ActiveDisplayInfo {
+            unique_id: uid,
+            display_id,
+            primary,
+            current_orientation,
+            native_orientation,
+        };
+
+        if active && backlight_on && best_active_lit.is_none() {
+            best_active_lit = Some(info.clone());
         }
         if active && best_active.is_none() {
-            best_active = Some(uid.clone());
+            best_active = Some(info.clone());
         }
         if backlight_on && best_lit.is_none() {
-            best_lit = Some(uid.clone());
+            best_lit = Some(info.clone());
         }
         if primary && best_primary.is_none() {
-            best_primary = Some(uid);
+            best_primary = Some(info);
         }
     }
 
-    best_active.or(best_lit).or(best_primary)
+    let picked = best_active_lit.or(best_active).or(best_lit).or(best_primary);
+    (picked, summaries.join(","))
+}
+
+fn pick_touch_service_id(
+    surfaces: &[idevice::services::core_device::hid::HidSurface],
+    active_display: Option<&ActiveDisplayInfo>,
+) -> u64 {
+    let digitizers: Vec<_> = surfaces
+        .iter()
+        .filter(|s| s.primary_usage_page == Some(0x0D))
+        .collect();
+    if digitizers.is_empty() {
+        return idevice::services::core_device::hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN;
+    }
+    if digitizers.len() == 1 {
+        return digitizers[0].service_id;
+    }
+    let is_secondary = active_display.map(|d| d.is_secondary()).unwrap_or(false);
+    if is_secondary {
+        if let Some(uid) = active_display.map(|d| d.unique_id.as_str()) {
+            if let Some(matched) = digitizers.iter().find(|s| {
+                s.product.as_deref().map(|p| p.contains(uid)).unwrap_or(false)
+            }) {
+                return matched.service_id;
+            }
+        }
+        if let Some(non_main) = digitizers.iter().find(|s| {
+            s.service_id != idevice::services::core_device::hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
+                && s.service_id != idevice::services::core_device::hid::DIGITIZER_SURFACE_TOUCHSCREEN_GESTURE
+        }) {
+            return non_main.service_id;
+        }
+        if let Some(non_main) = digitizers.iter().find(|s| {
+            s.service_id != idevice::services::core_device::hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
+        }) {
+            return non_main.service_id;
+        }
+    }
+    if let Some(main) = digitizers.iter().find(|s| {
+        s.service_id == idevice::services::core_device::hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
+    }) {
+        return main.service_id;
+    }
+    digitizers[0].service_id
+}
+
+async fn refresh_touch_surface(
+    universal_hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>,
+    active_display: Option<&ActiveDisplayInfo>,
+) -> u64 {
+    match tokio::time::timeout(Duration::from_secs(3), universal_hid.list_connected_services()).await {
+        Ok(Ok(surfaces)) => {
+            let chosen = pick_touch_service_id(&surfaces, active_display);
+            let desc: Vec<String> = surfaces
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{{id={},prod={:?},page={:?},usage={:?}}}",
+                        s.service_id, s.product, s.primary_usage_page, s.primary_usage
+                    )
+                })
+                .collect();
+            crate::emit_diagnostic(
+                1,
+                &format!(
+                    "hid_surfaces count={} chosen_touch_service_id={} active_uid={:?} active_id={:?} surfaces=[{}]",
+                    surfaces.len(),
+                    chosen,
+                    active_display.map(|d| d.unique_id.as_str()),
+                    active_display.and_then(|d| d.display_id),
+                    desc.join(",")
+                ),
+            );
+            chosen
+        }
+        Ok(Err(err)) => {
+            crate::emit_diagnostic(
+                2,
+                &format!("hid_surfaces list_connected_services error={err:?}, fallback=257"),
+            );
+            idevice::services::core_device::hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
+        }
+        Err(_) => {
+            crate::emit_diagnostic(2, "hid_surfaces list_connected_services timeout, fallback=257");
+            idevice::services::core_device::hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
+        }
+    }
 }
 
 /// Manages an on-demand CoreDevice `displayservice` media stream during PNG probe mode.
-/// iOS's `dtuhidd` (`UniversalHidServiceClient`) silently drops synthetic touch & keyboard
-/// HID reports unless a displayservice media stream is active, BUT keeping the displayservice
-/// audio stream active permanently causes iOS's `mediaserverd`/`AVConference` to hijack and
-/// silence app-level WebRTC microphone capture (`micLevel = 0.00`).
-///
-/// Strategy:
-/// 1. At idle (listening / speaking), keep only the RSD `DisplayServiceClient` open (zero audio impact).
-/// 2. On HID command, try video-only `start_media_stream` first (4s timeout, prioritizing active display)
-///    so `mediaserverd` audio is never touched if iOS accepts video-only.
-/// 3. Only if video-only is rejected by the negotiator, fall back to audio+video for the 1.2s HID burst
-///    and immediately tear it down once the burst finishes.
-const HID_AUTH_IDLE_MS: u64 = 1200;
+/// Strict upstream `audio -> video` order with the real integer `displayID` from `getdisplayinfo`,
+/// followed by 300ms settle + `UniversalHidServiceClient` reconnect so `backboardd` binds the
+/// authenticated HID surface. Idle teardown after 4500ms frees WebRTC microphone capture.
+const HID_AUTH_IDLE_MS: u64 = 4500;
 const HID_AUTH_START_TIMEOUT: Duration = Duration::from_secs(4);
 
 struct HidAuthSession {
@@ -148,6 +439,7 @@ struct HidAuthSession {
     receiver_ip: String,
     sender_ip: String,
     active: bool,
+    active_display_id: Option<i64>,
     idle_deadline: Option<tokio::time::Instant>,
 }
 
@@ -159,9 +451,6 @@ impl HidAuthSession {
         if !handshake.services.contains_key(DISPLAY_SERVICE) {
             return None;
         }
-        // Do NOT connect DisplayServiceClient::connect_rsd at startup/idle: on iOS 26/27 even
-        // opening the displayservice RSD XPC channel wakes ScreenCapture/AVConference and can
-        // silence WebRTC VoiceProcessingIO microphone capture. Connect lazily on first HID event.
         let audio_udp = adapter.bind_udp(0).await.ok()?;
         let video_udp = adapter.bind_udp(0).await.ok()?;
         let receiver_ip = adapter.host_ip().to_string();
@@ -173,36 +462,78 @@ impl HidAuthSession {
             receiver_ip,
             sender_ip,
             active: false,
+            active_display_id: None,
             idle_deadline: None,
         })
+    }
+
+    fn touch_idle_deadline(&mut self) {
+        self.idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(HID_AUTH_IDLE_MS));
+    }
+
+    fn extend_idle_deadline_for_active_touch(&mut self) {
+        self.idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(500));
     }
 
     async fn reconnect_client(
         &mut self,
         adapter: &mut tcp::handle::AdapterHandle,
         handshake: &mut RsdHandshake,
-    ) {
-        if self.client.is_some() || !handshake.services.contains_key(DISPLAY_SERVICE) {
-            return;
+    ) -> Result<(), PublicFailure> {
+        if self.client.is_some() {
+            return Ok(());
         }
-        self.client = stage(
+        if !handshake.services.contains_key(DISPLAY_SERVICE) {
+            return Err(display_service_connection_failed());
+        }
+        let client = stage(
             HID_AUTH_START_TIMEOUT,
             display_service_connection_failed(),
             DisplayServiceClient::connect_rsd(adapter, handshake),
         )
-        .await
-        .ok();
+        .await?;
+        self.client = Some(client);
+        Ok(())
     }
 
-    async fn ensure_active(&mut self, active_display_unique_id: Option<&str>) -> bool {
-        self.idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(HID_AUTH_IDLE_MS));
-        if self.active {
-            return true;
+    /// Ensures the `displayservice` media stream is active for the currently active display.
+    /// Returns `Ok(true)` when a new stream was just established (caller MUST reconnect
+    /// `UniversalHidServiceClient` and re-enumerate HID surfaces), `Ok(false)` if already active
+    /// on the matching display, or `Err(PublicFailure)` on failure (never silently ignored).
+    async fn ensure_active(
+        &mut self,
+        active_display: Option<&ActiveDisplayInfo>,
+    ) -> Result<bool, PublicFailure> {
+        self.touch_idle_deadline();
+        let desired_display_id = active_display
+            .and_then(|d| d.display_id)
+            .unwrap_or(PRIMARY_DISPLAY_ID);
+
+        if self.active && self.active_display_id == Some(desired_display_id) {
+            return Ok(false);
         }
+        if self.active && self.active_display_id != Some(desired_display_id) {
+            crate::emit_diagnostic(
+                1,
+                &format!(
+                    "hid_auth_stream switching display_id {:?} -> {}",
+                    self.active_display_id, desired_display_id
+                ),
+            );
+            if let Some(display) = self.client.as_mut() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), display.stop_media_stream()).await;
+            }
+            self.active = false;
+            self.active_display_id = None;
+        }
+
         let Some(display) = self.client.as_mut() else {
             self.idle_deadline = None;
-            return false;
+            crate::emit_diagnostic(3, "hid_auth_stream=failed reason=no_display_client");
+            return Err(display_service_connection_failed());
         };
+
+        let started = std::time::Instant::now();
         let call_info = CallInfoBlob {
             call_id: 0,
             client_version: 1,
@@ -213,22 +544,71 @@ impl HidAuthSession {
             audio_device_uid: None,
         };
         let client_session_id = uuid::Uuid::new_v4();
-        let prefer_secondary = active_display_unique_id
-            .map(|id| id.contains("LCD-1") || id.contains("1"))
-            .unwrap_or(false);
-        let display_ids: [i64; 3] = if prefer_secondary {
-            [2, PRIMARY_DISPLAY_ID, 0]
-        } else {
-            [PRIMARY_DISPLAY_ID, 2, 0]
-        };
 
-        // Pass 1: Video-only (zero audio session impact on mediaserverd / WebRTC mic).
-        for display_id in display_ids {
+        // Build candidate display IDs strictly from getdisplayinfo's real integer displayID first.
+        let mut candidate_ids: Vec<i64> = Vec::with_capacity(2);
+        if let Some(real_id) = active_display.and_then(|d| d.display_id) {
+            candidate_ids.push(real_id);
+        }
+        if !candidate_ids.contains(&PRIMARY_DISPLAY_ID) {
+            candidate_ids.push(PRIMARY_DISPLAY_ID);
+        }
+
+        // Strict upstream order: audio -> video with the same client_session_id.
+        let audio_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+        let audio_offer = build_screen_audio_offer(&audio_call_id, &call_info).map_err(|_| {
+            crate::emit_diagnostic(3, "hid_auth_stream=failed reason=audio_offer_build");
+            media_start_failure()
+        })?;
+        let audio_parameters = build_start_audio_parameters(
+            &self.receiver_ip,
+            self.audio_udp.local_port(),
+            &self.sender_ip,
+            AUDIO_SENDER_PORT,
+            audio_offer,
+            CLIENT_SUPPORTED_FEATURES,
+            client_session_id,
+        );
+        match tokio::time::timeout(HID_AUTH_START_TIMEOUT, display.start_media_stream(audio_parameters)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                crate::emit_diagnostic(
+                    3,
+                    &format!(
+                        "hid_auth_stream=failed stage=audio err={err:?} elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    ),
+                );
+                self.client = None;
+                self.active = false;
+                self.active_display_id = None;
+                self.idle_deadline = None;
+                return Err(media_start_failure());
+            }
+            Err(_) => {
+                crate::emit_diagnostic(
+                    3,
+                    &format!(
+                        "hid_auth_stream=failed stage=audio reason=timeout elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    ),
+                );
+                self.client = None;
+                self.active = false;
+                self.active_display_id = None;
+                self.idle_deadline = None;
+                return Err(media_start_failure());
+            }
+        }
+
+        let mut last_video_err = String::from("no_candidate");
+        for display_id in candidate_ids {
             let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
             let our_video_ssrc = nonzero_video_ssrc(uuid::Uuid::new_v4());
             let Ok(video_offer) =
                 build_userspace_video_offer(&video_call_id, &call_info, our_video_ssrc)
             else {
+                last_video_err = "video_offer_build".into();
                 continue;
             };
             let video_parameters = build_start_video_parameters(
@@ -241,71 +621,46 @@ impl HidAuthSession {
                 display_id,
                 client_session_id,
             );
-            if matches!(
-                tokio::time::timeout(HID_AUTH_START_TIMEOUT, display.start_media_stream(video_parameters)).await,
-                Ok(Ok(_))
-            ) {
-                eprintln!("devicehub.rust hid_auth_stream=ok mode=video_only display_id={display_id}");
-                self.active = true;
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                return true;
-            }
-        }
-
-        // Pass 2: Fallback to burst-scoped audio+video if iOS negotiator requires audio setup first.
-        let audio_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
-        if let Ok(audio_offer) = build_screen_audio_offer(&audio_call_id, &call_info) {
-            let audio_parameters = build_start_audio_parameters(
-                &self.receiver_ip,
-                self.audio_udp.local_port(),
-                &self.sender_ip,
-                AUDIO_SENDER_PORT,
-                audio_offer,
-                CLIENT_SUPPORTED_FEATURES,
-                client_session_id,
-            );
-            let audio_ok = matches!(
-                tokio::time::timeout(HID_AUTH_START_TIMEOUT, display.start_media_stream(audio_parameters)).await,
-                Ok(Ok(_))
-            );
-            if audio_ok {
-                for display_id in display_ids {
-                    let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
-                    let our_video_ssrc = nonzero_video_ssrc(uuid::Uuid::new_v4());
-                    let Ok(video_offer) =
-                        build_userspace_video_offer(&video_call_id, &call_info, our_video_ssrc)
-                    else {
-                        continue;
-                    };
-                    let video_parameters = build_start_video_parameters(
-                        &self.receiver_ip,
-                        self.video_udp.local_port(),
-                        &self.sender_ip,
-                        VIDEO_SENDER_PORT,
-                        video_offer,
-                        CLIENT_SUPPORTED_FEATURES,
-                        display_id,
-                        client_session_id,
+            match tokio::time::timeout(HID_AUTH_START_TIMEOUT, display.start_media_stream(video_parameters)).await {
+                Ok(Ok(_)) => {
+                    self.active = true;
+                    self.active_display_id = Some(display_id);
+                    crate::emit_diagnostic(
+                        1,
+                        &format!(
+                            "hid_auth_stream=ok mode=audio_video display_id={} active_uid={:?} elapsed_ms={}",
+                            display_id,
+                            active_display.map(|d| d.unique_id.as_str()),
+                            started.elapsed().as_millis()
+                        ),
                     );
-                    if matches!(
-                        tokio::time::timeout(HID_AUTH_START_TIMEOUT, display.start_media_stream(video_parameters)).await,
-                        Ok(Ok(_))
-                    ) {
-                        eprintln!("devicehub.rust hid_auth_stream=ok mode=audio_video_burst display_id={display_id}");
-                        self.active = true;
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                        return true;
-                    }
+                    // Wait 300ms for backboardd to re-match authenticated HID surfaces.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    return Ok(true);
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(2), display.stop_media_stream()).await;
+                Ok(Err(err)) => {
+                    last_video_err = format!("display_id={display_id} err={err:?}");
+                }
+                Err(_) => {
+                    last_video_err = format!("display_id={display_id} timeout");
+                }
             }
         }
 
-        eprintln!("devicehub.rust hid_auth_stream=failed");
+        let _ = tokio::time::timeout(Duration::from_secs(2), display.stop_media_stream()).await;
+        crate::emit_diagnostic(
+            3,
+            &format!(
+                "hid_auth_stream=failed stage=video detail={} elapsed_ms={}",
+                last_video_err,
+                started.elapsed().as_millis()
+            ),
+        );
         self.client = None;
         self.active = false;
+        self.active_display_id = None;
         self.idle_deadline = None;
-        false
+        Err(video_negotiation_rejected())
     }
 
     async fn stop_if_active(&mut self) {
@@ -314,18 +669,24 @@ impl HidAuthSession {
             if let Some(display) = self.client.as_mut() {
                 let _ = tokio::time::timeout(Duration::from_secs(2), display.stop_media_stream()).await;
             }
+            crate::emit_diagnostic(
+                1,
+                &format!(
+                    "hid_auth_stream=stopped display_id={:?} idle_ms={}",
+                    self.active_display_id, HID_AUTH_IDLE_MS
+                ),
+            );
             self.active = false;
+            self.active_display_id = None;
         }
-        // Drop the RSD DisplayServiceClient completely when idle so iOS's displayservice XPC
-        // session does not linger and interfere with WebRTC microphone capture.
         self.client = None;
     }
 }
 
-async fn query_active_display_unique_id(
+async fn query_active_display_info(
     provider: &mut impl RsdProvider,
     handshake: &RsdHandshake,
-) -> Option<String> {
+) -> Option<ActiveDisplayInfo> {
     let feature = "com.apple.coredevice.feature.getdisplayinfo";
     let service = handshake
         .services
@@ -355,27 +716,30 @@ async fn query_active_display_unique_id(
         }
     };
     let output = tokio::time::timeout(Duration::from_secs(3), fut).await.ok()?.ok()?;
-    pick_active_display_unique_id(&output)
+    let (picked, summary) = pick_active_display_info(&output);
+    crate::emit_diagnostic(
+        0,
+        &format!("display_info picked={:?} all=[{}]", picked, summary),
+    );
+    picked
 }
 
 async fn read_probe_frame(
     screenshot_client: &mut ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite>>,
     display_unique_id: Option<&str>,
-    emitter: &EventEmitter,
-) -> Result<crate::png::PngDimensions, PublicFailure> {
+) -> Result<(Vec<u8>, crate::png::PngDimensions), PublicFailure> {
     let screenshot = stage(
         SCREENSHOT_TIMEOUT,'''),
-('        screenshot_client.take_screenshot(None, ImageFormat::Png),',
- '        screenshot_client.take_screenshot(display_unique_id, ImageFormat::Png),'),
-('    emitter.screenshot(screenshot, dimensions)?;\n    Ok(dimensions)\n}', '''    emitter.screenshot(screenshot, dimensions)?;
-    Ok(dimensions)
+    ('        screenshot_client.take_screenshot(None, ImageFormat::Png),',
+     '        screenshot_client.take_screenshot(display_unique_id, ImageFormat::Png),'),
+    ('    })?;\n    emitter.screenshot(screenshot, dimensions)?;\n    Ok(dimensions)\n}', '''    })?;
+    Ok((screenshot, dimensions))
 }
 
 async fn read_dvt_probe_frame(
     provider: &mut impl RsdProvider,
     handshake: &mut RsdHandshake,
-    emitter: &EventEmitter,
-) -> Result<crate::png::PngDimensions, PublicFailure> {
+) -> Result<(Vec<u8>, crate::png::PngDimensions), PublicFailure> {
     let mut dvt = stage(
         SCREENSHOT_TIMEOUT,
         screenshot_service_connection_failed(),
@@ -413,36 +777,57 @@ async fn read_dvt_probe_frame(
             "The target returned an invalid DVT PNG screenshot.",
         )
     })?;
-    emitter.screenshot(screenshot, dimensions)?;
-    Ok(dimensions)
+    Ok((screenshot, dimensions))
 }'''),
-("    let mut universal_hid = stage(INPUT_TIMEOUT, input_service_connection_failed(),",
- """    // Prepare RSD DisplayServiceClient without starting any media stream at idle so iOS's
-    // microphone stays 100% free for WebRTC voice input; start/stop on-demand around HID bursts.
-    let mut hid_auth = HidAuthSession::prepare(adapter, handshake).await;
+    ("    let mut universal_hid = stage(INPUT_TIMEOUT, input_service_connection_failed(),",
+     """    let mut hid_auth = HidAuthSession::prepare(adapter, handshake).await;
     let mut universal_hid = stage(INPUT_TIMEOUT, input_service_connection_failed(),"""),
-("    let initial_orientation = stage(INPUT_TIMEOUT, orientation_state_failed(),\n        orientation.current_orientation()).await?;",
- "    let mut current_orientation = stage(INPUT_TIMEOUT, orientation_state_failed(),\n        orientation.current_orientation()).await?;"),
-("            update_geometry_orientation(&mut geometry, &initial_orientation)?;",
- "            update_geometry_orientation(&mut geometry, &current_orientation)?;"),
-("    let result = 'probe: loop {", """    // Prefer CoreDevice screencaptureservice targeting the currently active display
-    // (critical on foldable iPhone Duo where primary LCD is off while inner LCD-1 is active),
-    // and seamlessly fall back to DVT screenshot service if CoreDevice rejects capture.
-    let mut screen = open_screenshot_service(readiness, adapter, handshake).await.ok();
-    let mut active_display_id = query_active_display_unique_id(adapter, handshake).await;
+    ("    let initial_orientation = stage(INPUT_TIMEOUT, orientation_state_failed(),\n        orientation.current_orientation()).await?;",
+     "    let mut current_orientation = stage(INPUT_TIMEOUT, orientation_state_failed(),\n        orientation.current_orientation()).await?;"),
+    ("    let keyboard_service_id = stage(INPUT_TIMEOUT, input_service_connection_failed(),",
+     "    let mut keyboard_service_id = stage(INPUT_TIMEOUT, input_service_connection_failed(),"),
+    ("    let result = 'probe: loop {", """    let mut screen = open_screenshot_service(readiness, adapter, handshake).await.ok();
+    let mut active_display = query_active_display_info(adapter, handshake).await;
+    let mut touch_service_id = refresh_touch_surface(&mut universal_hid, active_display.as_ref()).await;
     let mut frame_counter: u32 = 0;
     let mut consecutive_capture_failures: u32 = 0;
     let mut pending_hid_command: Option<ControlCommand> = None;
     let result = 'probe: loop {
         if let Some(command) = pending_hid_command.take() {
             if let Some(ref mut auth) = hid_auth {
-                if auth.client.is_none() {
-                    auth.reconnect_client(adapter, handshake).await;
+                if let Err(failure) = auth.reconnect_client(adapter, handshake).await {
+                    break 'probe Err(failure);
                 }
-                auth.ensure_active(active_display_id.as_deref()).await;
+                match auth.ensure_active(active_display.as_ref()).await {
+                    Ok(true) => {
+                        // Stream newly established & settled 300ms: reconnect UniversalHidServiceClient
+                        // so dtuhidd/backboardd binds the authenticated HID surface, then enumerate surfaces.
+                        universal_hid = match stage(
+                            INPUT_TIMEOUT,
+                            input_service_connection_failed(),
+                            UniversalHidServiceClient::connect_rsd(adapter, handshake),
+                        ).await {
+                            Ok(client) => client,
+                            Err(failure) => break 'probe Err(failure),
+                        };
+                        keyboard_service_id = match stage(
+                            INPUT_TIMEOUT,
+                            input_service_connection_failed(),
+                            universal_hid.create_keyboard_service(&KeyboardServiceConfiguration::default()),
+                        ).await {
+                            Ok(id) => id,
+                            Err(failure) => break 'probe Err(failure),
+                        };
+                        touch_service_id = refresh_touch_surface(&mut universal_hid, active_display.as_ref()).await;
+                    }
+                    Ok(false) => {}
+                    Err(failure) => {
+                        break 'probe Err(failure);
+                    }
+                }
             }
             if let Err(failure) = handle_control_command(command, None, 0,
-                &mut universal_hid, keyboard_service_id, &mut indigo_hid,
+                &mut universal_hid, touch_service_id, keyboard_service_id, &mut indigo_hid,
                 &mut orientation, &mut cleanup).await {
                 break 'probe Err(failure);
             }
@@ -451,59 +836,92 @@ async fn read_dvt_probe_frame(
             if let Ok(refreshed_ori) = orientation.current_orientation().await {
                 current_orientation = refreshed_ori;
             }
-        }
-        let active_display_hint = active_display_id.clone();"""),
-("        loop {\n            tokio::select! {",
- """        loop {
+        }"""),
+    ("        loop {\n            tokio::select! {",
+     """        loop {
             let auth_deadline = hid_auth.as_ref().and_then(|a| if a.active { a.idle_deadline } else { None });
             tokio::select! {"""),
-("                    if let Err(failure) = handle_control_command(command, None, 0,",
- """                    if !matches!(command, ControlCommand::ReleaseAllInput) {
+    ("                    if let Err(failure) = handle_control_command(command, None, 0,\n                        &mut universal_hid, keyboard_service_id, &mut indigo_hid,\n                        &mut orientation, &mut cleanup).await {",
+     """                    if !matches!(command, ControlCommand::ReleaseAllInput) {
                         if let Some(ref mut auth) = hid_auth {
-                            if auth.client.is_none() {
+                            if !auth.active || auth.client.is_none() {
                                 pending_hid_command = Some(command);
                                 break;
                             }
-                            auth.ensure_active(active_display_hint.as_deref()).await;
+                            auth.touch_idle_deadline();
                         }
                     }
-                    if let Err(failure) = handle_control_command(command, None, 0,"""),
-("                outcome = &mut capture => {",
- """                _ = async {
+                    if let Err(failure) = handle_control_command(command, None, 0,
+                        &mut universal_hid, touch_service_id, keyboard_service_id, &mut indigo_hid,
+                        &mut orientation, &mut cleanup).await {"""),
+    ("                outcome = &mut capture => {",
+     """                _ = async {
                     match auth_deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending::<()>().await,
                     }
                 }, if auth_deadline.is_some() => {
-                    if let Some(ref mut auth) = hid_auth {
+                    if cleanup.touch_active {
+                        if let Some(ref mut auth) = hid_auth {
+                            auth.extend_idle_deadline_for_active_touch();
+                        }
+                    } else if let Some(ref mut auth) = hid_auth {
                         auth.stop_if_active().await;
                     }
                 }
                 outcome = &mut capture => {"""),
-("    cleanup_inputs(&mut cleanup, &mut universal_hid, keyboard_service_id, &mut indigo_hid).await;\n    result",
- """    cleanup_inputs(&mut cleanup, &mut universal_hid, keyboard_service_id, &mut indigo_hid).await;
+    ("    cleanup_inputs(&mut cleanup, &mut universal_hid, keyboard_service_id, &mut indigo_hid).await;\n    result",
+     """    cleanup_inputs(&mut cleanup, &mut universal_hid, keyboard_service_id, &mut indigo_hid).await;
     if let Some(ref mut auth) = hid_auth {
         auth.stop_if_active().await;
     }
     result"""),
-('            let dimensions = capture_screenshot(readiness, adapter, handshake, emitter).await?;', '''            if frame_counter > 0 && frame_counter % 25 == 0 {
-                if let Some(refreshed) = query_active_display_unique_id(adapter, handshake).await {
-                    active_display_id = Some(refreshed);
+    ('''            let dimensions = capture_screenshot(readiness, adapter, handshake, emitter).await?;
+            let mut geometry = DhDisplayGeometry {
+                pixel_width: dimensions.width, pixel_height: dimensions.height,
+                orientation: DhOrientation::Unknown as u32,
+                non_flat_orientation: DhOrientation::Unknown as u32,
+                orientation_locked: 0, reserved: [0; 7],
+            };
+            // This portrait-only experiment rejects rotated frames in the app.
+            update_geometry_orientation(&mut geometry, &initial_orientation)?;
+            emitter.display_geometry(geometry)?;''',
+     '''            if frame_counter > 0 && frame_counter % 25 == 0 {
+                if let Some(refreshed) = query_active_display_info(adapter, handshake).await {
+                    if active_display.as_ref().map(|d| d.unique_id.as_str()) != Some(refreshed.unique_id.as_str()) {
+                        crate::emit_diagnostic(
+                            1,
+                            &format!(
+                                "active_display_changed {:?} -> {} (id={:?}, pri={}, ori={:?})",
+                                active_display.as_ref().map(|d| d.unique_id.as_str()),
+                                refreshed.unique_id,
+                                refreshed.display_id,
+                                refreshed.primary,
+                                refreshed.current_orientation
+                            ),
+                        );
+                    }
+                    active_display = Some(refreshed);
                 }
             }
             frame_counter = frame_counter.wrapping_add(1);
-            let maybe_dimensions: Option<crate::png::PngDimensions> = match screen.as_mut() {
-                Some(client) => match read_probe_frame(client, active_display_id.as_deref(), emitter).await {
+            let is_secondary = active_display.as_ref().map(|d| d.is_secondary()).unwrap_or(false);
+            if screen.is_none() {
+                screen = open_screenshot_service(readiness, adapter, handshake).await.ok();
+            }
+            let maybe_frame: Option<(Vec<u8>, crate::png::PngDimensions)> = match screen.as_mut() {
+                Some(client) => match read_probe_frame(client, active_display.as_ref().map(|d| d.unique_id.as_str())).await {
                     Ok(frame) => {
                         consecutive_capture_failures = 0;
                         Some(frame)
                     }
-                    Err(_) => {
-                        // Refresh active display ID and reconnect CoreDevice once, then fall back to DVT.
-                        active_display_id = query_active_display_unique_id(adapter, handshake).await;
+                    Err(first_err) => {
+                        // Refresh active display and immediately reconnect CoreDevice screencaptureservice.
+                        active_display = query_active_display_info(adapter, handshake).await;
+                        let is_secondary_now = active_display.as_ref().map(|d| d.is_secondary()).unwrap_or(is_secondary);
                         screen = open_screenshot_service(readiness, adapter, handshake).await.ok();
                         let core_retry = match screen.as_mut() {
-                            Some(client) => read_probe_frame(client, active_display_id.as_deref(), emitter).await,
+                            Some(client) => read_probe_frame(client, active_display.as_ref().map(|d| d.unique_id.as_str())).await,
                             None => Err(screenshot_service_connection_failed()),
                         };
                         match core_retry {
@@ -512,53 +930,145 @@ async fn read_dvt_probe_frame(
                                 Some(frame)
                             }
                             Err(_) => {
-                                screen = None;
-                                match read_dvt_probe_frame(adapter, handshake, emitter).await {
-                                    Ok(frame) => {
-                                        consecutive_capture_failures = 0;
-                                        Some(frame)
+                                // NEVER fall back to DVT on secondary/unfolded display (LCD-1), because DVT
+                                // only captures the powered-off outer LCD-0 (37KB black frame) forever.
+                                if is_secondary_now {
+                                    consecutive_capture_failures = consecutive_capture_failures.saturating_add(1);
+                                    crate::emit_diagnostic(
+                                        2,
+                                        &format!(
+                                            "screencapture_retry secondary_uid={:?} failures={} err={}",
+                                            active_display.as_ref().map(|d| d.unique_id.as_str()),
+                                            consecutive_capture_failures,
+                                            first_err.code
+                                        ),
+                                    );
+                                    if consecutive_capture_failures >= 10 {
+                                        Err(first_err)?
                                     }
-                                    Err(err) => {
-                                        consecutive_capture_failures = consecutive_capture_failures.saturating_add(1);
-                                        if consecutive_capture_failures >= 5 {
-                                            Err(err)?
+                                    screen = None;
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    None
+                                } else {
+                                    // Primary display: allow transient single-frame DVT fallback without
+                                    // permanently disabling CoreDevice reconnect on subsequent frames.
+                                    screen = None;
+                                    match read_dvt_probe_frame(adapter, handshake).await {
+                                        Ok(frame) => {
+                                            consecutive_capture_failures = 0;
+                                            Some(frame)
                                         }
-                                        tokio::time::sleep(Duration::from_millis(250)).await;
-                                        screen = open_screenshot_service(readiness, adapter, handshake).await.ok();
-                                        None
+                                        Err(err) => {
+                                            consecutive_capture_failures = consecutive_capture_failures.saturating_add(1);
+                                            if consecutive_capture_failures >= 8 {
+                                                Err(err)?
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(250)).await;
+                                            None
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 },
-                None => match read_dvt_probe_frame(adapter, handshake, emitter).await {
-                    Ok(frame) => {
-                        consecutive_capture_failures = 0;
-                        Some(frame)
-                    }
-                    Err(err) => {
+                None => {
+                    if is_secondary {
                         consecutive_capture_failures = consecutive_capture_failures.saturating_add(1);
-                        if consecutive_capture_failures >= 5 {
-                            Err(err)?
+                        crate::emit_diagnostic(
+                            2,
+                            &format!(
+                                "screencapture_reconnect_pending secondary_uid={:?} failures={}",
+                                active_display.as_ref().map(|d| d.unique_id.as_str()),
+                                consecutive_capture_failures
+                            ),
+                        );
+                        if consecutive_capture_failures >= 10 {
+                            Err(screenshot_service_connection_failed())?
                         }
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        active_display_id = query_active_display_unique_id(adapter, handshake).await;
-                        screen = open_screenshot_service(readiness, adapter, handshake).await.ok();
+                        active_display = query_active_display_info(adapter, handshake).await;
+                        tokio::time::sleep(Duration::from_millis(200)).await;
                         None
+                    } else {
+                        match read_dvt_probe_frame(adapter, handshake).await {
+                            Ok(frame) => {
+                                consecutive_capture_failures = 0;
+                                Some(frame)
+                            }
+                            Err(err) => {
+                                consecutive_capture_failures = consecutive_capture_failures.saturating_add(1);
+                                if consecutive_capture_failures >= 8 {
+                                    Err(err)?
+                                }
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                active_display = query_active_display_info(adapter, handshake).await;
+                                None
+                            }
+                        }
                     }
-                },
+                }
             };
-            let Some(dimensions) = maybe_dimensions else {
+            let Some((screenshot_bytes, dimensions)) = maybe_frame else {
                 return Ok::<(), PublicFailure>(());
-            };'''),
-('    emitter.listener_ready(port)?;', '''    emitter.listener_ready(port)?;
+            };
+            let mut geometry = DhDisplayGeometry {
+                pixel_width: dimensions.width,
+                pixel_height: dimensions.height,
+                orientation: DhOrientation::Unknown as u32,
+                non_flat_orientation: DhOrientation::Unknown as u32,
+                orientation_locked: 0,
+                reserved: [0; 7],
+            };
+            update_geometry_orientation(&mut geometry, &current_orientation)?;
+            let is_landscape_frame = dimensions.width > dimensions.height;
+            let ori_is_landscape = geometry.orientation == DhOrientation::LandscapeLeft as u32
+                || geometry.orientation == DhOrientation::LandscapeRight as u32;
+            if is_landscape_frame && !ori_is_landscape {
+                let fallback_ori = active_display
+                    .as_ref()
+                    .and_then(|d| d.current_orientation)
+                    .filter(|o| matches!(o, DhOrientation::LandscapeLeft | DhOrientation::LandscapeRight))
+                    .unwrap_or(DhOrientation::LandscapeRight);
+                geometry.orientation = fallback_ori as u32;
+                geometry.non_flat_orientation = fallback_ori as u32;
+            } else if !is_landscape_frame && ori_is_landscape {
+                geometry.orientation = DhOrientation::Portrait as u32;
+                geometry.non_flat_orientation = DhOrientation::Portrait as u32;
+            }
+            if geometry.orientation == DhOrientation::LandscapeLeft as u32
+                || geometry.orientation == DhOrientation::LandscapeRight as u32
+            {
+                geometry.pixel_width = dimensions.width.min(dimensions.height);
+                geometry.pixel_height = dimensions.width.max(dimensions.height);
+            }
+            // STRICT ORDER: publish DisplayGeometry BEFORE Screenshot so Swift always validates
+            // touch coordinates against the matching native portrait geometry & real orientation.
+            emitter.display_geometry(geometry)?;
+            emitter.screenshot(screenshot_bytes, dimensions)?;'''),
+    ('                if let Err(failure) = handle_control_command(\n                        command,\n                        Some(&video_udp),\n                        VIDEO_SENDER_PORT,\n                        &mut universal_hid,\n                        keyboard_service_id,',
+     '                if let Err(failure) = handle_control_command(\n                        command,\n                        Some(&video_udp),\n                        VIDEO_SENDER_PORT,\n                        &mut universal_hid,\n                        idevice::services::core_device::hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,\n                        keyboard_service_id,'),
+    ('async fn handle_control_command(\n    command: ControlCommand,\n    video_udp: Option<&tcp::handle::UdpSocketHandle>,\n    remote_video_port: u16,\n    universal_hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>,\n    keyboard_service_id: u64,',
+     'async fn handle_control_command(\n    command: ControlCommand,\n    video_udp: Option<&tcp::handle::UdpSocketHandle>,\n    remote_video_port: u16,\n    universal_hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>,\n    touch_service_id: u64,\n    keyboard_service_id: u64,'),
+    ('                    universal_hid\n                        .tap(x, y)',
+     '                    universal_hid\n                        .tap_on(touch_service_id, x, y)'),
+    ('                    universal_hid\n                        .send_touch(TouchEvent::Down(TouchPoint::new(x, y)), None)',
+     '                    universal_hid\n                        .send_touch_on(touch_service_id, TouchEvent::Down(TouchPoint::new(x, y)), None)'),
+    ('                    universal_hid\n                        .send_touch(TouchEvent::Move(TouchPoint::new(x, y)), None)',
+     '                    universal_hid\n                        .send_touch_on(touch_service_id, TouchEvent::Move(TouchPoint::new(x, y)), None)'),
+    ('                    universal_hid\n                        .send_touch(TouchEvent::Up(TouchPoint::new(x, y)), None)',
+     '                    universal_hid\n                        .send_touch_on(touch_service_id, TouchEvent::Up(TouchPoint::new(x, y)), None)'),
+    ('                    universal_hid\n                        .send_touch(TouchEvent::Cancel, None)',
+     '                    universal_hid\n                        .send_touch_on(touch_service_id, TouchEvent::Cancel, None)'),
+    ('    emitter.listener_ready(port)?;', '''    emitter.listener_ready(port)?;
     let code = PairableHost::<RpPairingSocket<TcpStream>>::new_code();
     emitter.pairing_code(code.to_string())?;'''),
-('let mut host = PairableHost::new(socket, host_info);','let mut host = PairableHost::new(socket, host_info).with_code(code);')])
+    ('let mut host = PairableHost::new(socket, host_info);',
+     'let mut host = PairableHost::new(socket, host_info).with_code(code);'),
+])
+
 # The dependency in this build directory is the verified snapshot with the change above.
-p=Path('Scripts/build-protocol-xcframework.sh')
-s=p.read_text().replace('python3 "$REPOSITORY_ROOT/BuildSupport/bootstrap_idevice.py"','')
+p = Path('Scripts/build-protocol-xcframework.sh')
+s = p.read_text().replace('python3 "$REPOSITORY_ROOT/BuildSupport/bootstrap_idevice.py"', '')
 p.write_text(s)
 PY
 bash Scripts/build-protocol-xcframework.sh

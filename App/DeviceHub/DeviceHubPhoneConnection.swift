@@ -26,10 +26,38 @@ import os
 import UIKit
 import UniformTypeIdentifiers
 
-/// Hardware buttons a driver may offer beyond touch and text.
+/// Hardware buttons and special keys a driver may offer beyond touch and printable ASCII text.
 @MainActor protocol PhoneHardwareButtons: AnyObject {
     func pressHome() async throws
     func pressReturn() async throws
+    func pressKey(_ key: SpecialKey) async throws
+}
+
+@_silgen_name("dh_set_diagnostic_callback")
+private func dh_set_diagnostic_callback(_ callback: (@convention(c) (UInt8, UnsafePointer<CChar>?) -> Void)?)
+
+private enum DeviceHubFFIDiagnosticsBridge {
+    private static let installed: Bool = {
+        dh_set_diagnostic_callback { level, cMessage in
+            guard let cMessage else { return }
+            let message = String(cString: cMessage)
+            switch level {
+            case 0:
+                KairosLog.debug(.device, source: "DeviceHubFFI", message)
+            case 2:
+                KairosLog.warn(.device, source: "DeviceHubFFI", message)
+            case 3:
+                KairosLog.error(.device, source: "DeviceHubFFI", message)
+            default:
+                KairosLog.info(.device, source: "DeviceHubFFI", message)
+            }
+        }
+        return true
+    }()
+
+    static func installIfNeeded() {
+        _ = installed
+    }
 }
 
 /// Kairos' real on-device driver: DeviceHub over the 10.7.0.1 developer-service route.
@@ -64,6 +92,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
     let backend: PhoneControlBackend = .developerServices
     private let driver: NativeConnectionDriver
     private let setup: PhoneConnectionSetup
+    private var lastHIDDispatchedAt: Date?
 
     var state: PhoneConnectionState { setup.state }
     var inputReady: Bool { driver.inputReady }
@@ -97,6 +126,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
          loopbackMode: @escaping @MainActor () -> LoopbackTransportMode = { .auto },
          vpnDetector: any ForeignVPNDetecting = SystemVPNDetector(),
          probe: any LoopbackProbing = TCPLoopbackProbe()) throws {
+        DeviceHubFFIDiagnosticsBridge.installIfNeeded()
         let route = try ConnectionRoute(mode: .localVPN, peer: configuration.tunnel.deviceAddress)
         let recorder = try ConnectionDiagnostics.makeRecorder()
         let native = RoutedNativeClient.wrap(try NativeSessionClient.deviceHubLive(probeScreenshots: true),
@@ -140,14 +170,24 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
     func capture(runID: UUID) async throws -> PhoneScreenCapture {
         guard state.isReady, driver.session != nil else { throw PhoneControlError.notReady }
         let startedAt = Date()
-        // A fresh frame normally arrives every ~65 ms; wait briefly after a touch or a rotation.
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while driver.latestFrame.map({ Date().timeIntervalSince($0.metadata.receivedAt) > 1.5 }) ?? true {
-            guard ContinuousClock.now < deadline else {
+        let freshAfter = lastHIDDispatchedAt.flatMap { Date().timeIntervalSince($0) < 1.5 ? $0 : nil }
+        // A fresh frame normally arrives every ~65 ms; after any HID command, wait up to 1.5 s
+        // for a frame strictly newer than `lastHIDDispatchedAt` so we never reuse a pre-action frame.
+        let freshDeadline = ContinuousClock.now.advanced(by: .milliseconds(1500))
+        let overallDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while true {
+            if let frame = driver.latestFrame {
+                let notStale = Date().timeIntervalSince(frame.metadata.receivedAt) <= 1.5
+                let newerThanHID = freshAfter.map { frame.metadata.receivedAt > $0 } ?? true
+                if notStale && (newerThanHID || ContinuousClock.now >= freshDeadline) {
+                    break
+                }
+            }
+            guard ContinuousClock.now < overallDeadline else {
                 KairosLog.error(.device, source: "DeviceHub", "Screenshot timed out waiting for fresh frame")
                 throw Failure.noFrame
             }
-            try await Task.sleep(for: .milliseconds(40))
+            try await Task.sleep(for: .milliseconds(35))
         }
         guard let frame = driver.latestFrame else { throw Failure.noFrame }
         guard let png = Self.encodePNG(frame.image) else { throw Failure.encodingFailed }
@@ -168,21 +208,15 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         guard let session = driver.session, let frame = driver.latestFrame else { throw Failure.noSession }
         let meta = frame.metadata
         let displayW = frame.image.width, displayH = frame.image.height
-        // In PNG probe mode, `.screenshot` frames already carry displayed-orientation pixel dimensions
-        // (e.g. 2853×2007 on unfolded iPhone Duo LCD-1), while DeviceHubKit synthesizes `.landscapeLeft`
-        // purely from `height < width`. Avoid rotating an already-oriented screenshot by 90°.
-        let effectiveOrientation: ScreenOrientation =
-            (displayW == meta.pixelSize.width && displayH == meta.pixelSize.height)
-                ? .portrait
-                : meta.orientation
-        let command = Self.nativeCommand(event, targetPixels: meta.pixelSize, orientation: effectiveOrientation)
+        let nativeTarget = Self.nativePortraitSize(for: meta.pixelSize, orientation: meta.orientation)
+        let command = Self.nativeCommand(event, targetPixels: nativeTarget, orientation: meta.orientation)
         KairosLog.info(.device, source: "DeviceHub", "HID send: \(Self.describeInput(event, width: displayW, height: displayH))", metadata: [
-            "ori": "\(effectiveOrientation)",
-            "rawOri": "\(meta.orientation)",
-            "target": "\(meta.pixelSize.width)x\(meta.pixelSize.height)",
+            "ori": "\(meta.orientation)",
+            "target": "\(nativeTarget.width)x\(nativeTarget.height)",
             "img": "\(displayW)x\(displayH)"
         ])
         try await session.command(command)
+        lastHIDDispatchedAt = Date()
         onHIDCommandSent?()
     }
 
@@ -190,6 +224,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         guard let session = driver.session else { throw Failure.noSession }
         KairosLog.info(.device, source: "DeviceHub", "HID pressHome")
         try await session.command(.buttonTap(.home))
+        lastHIDDispatchedAt = Date()
         onHIDCommandSent?()
     }
 
@@ -197,6 +232,25 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         guard let session = driver.session else { throw Failure.noSession }
         KairosLog.info(.device, source: "DeviceHub", "HID pressReturn")
         try await session.command(.keyTap(.return, modifiers: []))
+        lastHIDDispatchedAt = Date()
+        onHIDCommandSent?()
+    }
+
+    func pressKey(_ key: SpecialKey) async throws {
+        guard let session = driver.session else { throw Failure.noSession }
+        let deviceKey: DeviceKey = switch key {
+        case .backspace, .delete: .delete
+        case .escape: .escape
+        case .tab: .tab
+        case .space: .space
+        case .up: .upArrow
+        case .down: .downArrow
+        case .left: .leftArrow
+        case .right: .rightArrow
+        }
+        KairosLog.info(.device, source: "DeviceHub", "HID pressKey(\(key.rawValue))")
+        try await session.command(.keyTap(deviceKey, modifiers: []))
+        lastHIDDispatchedAt = Date()
         onHIDCommandSent?()
     }
 
@@ -215,6 +269,22 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
 
     // MARK: Mapping
 
+    /// Ensures landscape orientations receive native portrait digitizer dimensions `(min, max)`.
+    nonisolated static func nativePortraitSize(
+        for pixelSize: PixelSize,
+        orientation: ScreenOrientation
+    ) -> PixelSize {
+        switch orientation {
+        case .landscapeLeft, .landscapeRight:
+            if pixelSize.width > pixelSize.height {
+                return PixelSize(width: pixelSize.height, height: pixelSize.width)
+            }
+            return pixelSize
+        case .portrait, .portraitUpsideDown:
+            return pixelSize
+        }
+    }
+
     /// Kairos' fractional input events (in displayed screenshot space) -> DeviceHub commands in
     /// native portrait digitizer pixel space, respecting `ScreenOrientation` (e.g. rotated / Duo unfolded).
     nonisolated static func nativeCommand(
@@ -222,7 +292,8 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         targetPixels: PixelSize,
         orientation: ScreenOrientation
     ) -> DeviceCommand {
-        let oriented = orientation.orientedSize(for: targetPixels)
+        let nativeTarget = nativePortraitSize(for: targetPixels, orientation: orientation)
+        let oriented = orientation.orientedSize(for: nativeTarget)
         let viewport = Viewport(
             origin: Point2D(x: 0, y: 0),
             size: Size2D(width: Double(max(1, oriented.width)), height: Double(max(1, oriented.height)))
@@ -233,13 +304,13 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
             if let mapped = RemoteCoordinateMapper.map(
                 Point2D(x: clampedX * viewport.size.width, y: clampedY * viewport.size.height),
                 in: viewport,
-                targetPixels: targetPixels,
+                targetPixels: nativeTarget,
                 orientation: orientation
             ) {
                 return mapped.point
             }
-            let maxX = Double(max(0, targetPixels.width - 1))
-            let maxY = Double(max(0, targetPixels.height - 1))
+            let maxX = Double(max(0, nativeTarget.width - 1))
+            let maxY = Double(max(0, nativeTarget.height - 1))
             return TargetPixelPoint(
                 x: min(maxX, max(0, clampedX * maxX)),
                 y: min(maxY, max(0, clampedY * maxY))

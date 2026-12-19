@@ -274,6 +274,64 @@ struct QwenOmniRealtimeTests {
 
         await brain.disconnect()
     }
+
+    @Test("Decodes clear/rect no-op, exact drag, hold+release longPress, doubleTap, anchored horizontal scroll, and special keys")
+    func skydiveFullActionVocabulary() async throws {
+        var decoder = SkydiveCommandDecoder(width: 720, height: 506)
+
+        // 1. computer.clear & computer.rect are no-ops
+        #expect(try decoder.decode(["type": "computer.clear"]) == nil)
+        #expect(try decoder.decode(["type": "computer.rect", "x": 10, "y": 10, "width": 100, "height": 50]) == nil)
+
+        // 2. computer.click clamps to 0...(limit - 1), supports double-tap and right-click long-press
+        #expect(try decoder.decode(["type": "computer.click", "x": 720, "y": 506]) == .tapPoint(x: 719, y: 505))
+        #expect(try decoder.decode(["type": "computer.click", "x": 360, "y": 250, "count": 2]) == .doubleTapPoint(x: 360, y: 250))
+        #expect(try decoder.decode(["type": "computer.click", "x": 360, "y": 250, "button": "right"]) == .longPressPoint(x: 360, y: 250, duration: 0.65))
+
+        // 3. computer.drag preserves exact start/end coordinates (e.g. Control Center top-right pull-down)
+        let ccDrag = try decoder.decode([
+            "type": "computer.drag",
+            "from": ["x": 690, "y": 8],
+            "to": ["x": 690, "y": 260],
+            "duration": 0.4,
+        ])
+        #expect(ccDrag == .drag(fromX: 690, fromY: 8, toX: 690, toY: 260, duration: 0.4))
+
+        // 4. computer.hold + computer.release in place (< 8px) decodes to longPressPoint (never .swipe(.up))
+        #expect(try decoder.decode(["type": "computer.hold", "x": 200, "y": 300]) == nil)
+        let longPress = try decoder.decode(["type": "computer.release", "x": 203, "y": 302])
+        #expect(longPress == .longPressPoint(x: 200, y: 300, duration: 0.65))
+
+        // 5. computer.scroll horizontal does NOT fall back to command["y"] and keeps Y anchor fixed
+        let hScroll = try decoder.decode(["type": "computer.scroll", "x": 400, "y": 320, "dx": -200, "dy": 0])
+        if case let .drag(fromX, fromY, toX, toY, _) = hScroll {
+            #expect(fromY == 320 && toY == 320)
+            #expect(toX < fromX)
+        } else {
+            Issue.record("Expected horizontal .drag, got \(String(describing: hScroll))")
+        }
+
+        // 6. computer.scroll with only y coordinate (no dy) must NOT treat y as scroll delta
+        #expect(throws: LiveBrainError.self) {
+            _ = try decoder.decode(["type": "computer.scroll", "x": 400, "y": 320])
+        }
+
+        // 7. Special keys
+        let expectedKeys: [(String, SpecialKey)] = [
+            ("backspace", .backspace),
+            ("delete", .delete),
+            ("escape", .escape),
+            ("tab", .tab),
+            ("space", .space),
+            ("up", .up),
+            ("down", .down),
+            ("left", .left),
+            ("right", .right),
+        ]
+        for (raw, expected) in expectedKeys {
+            #expect(try decoder.decode(["type": "computer.press", "key": raw]) == .key(expected))
+        }
+    }
 }
 
 // MARK: - ChatGPTSkydiveBrain Tests
@@ -481,7 +539,7 @@ struct ChatGPTSkydiveBrainTests {
         let actions = await collected.value
         #expect(actions == [
             .home,
-            .swipe(.down),
+            .drag(fromX: 360, fromY: 152, toX: 360, toY: 390, duration: 0.35),
             .type(text: "WeChat"),
             .enter,
             .tapPoint(x: 640, y: 480),
@@ -506,6 +564,64 @@ struct ChatGPTSkydiveBrainTests {
         #expect(foldedAction == .tapPoint(x: 360, y: 900))
 
         await brain.disconnect()
+    }
+
+    @Test("Decodes clear/rect no-op, exact drag, hold+release longPress, doubleTap, anchored horizontal scroll, and special keys")
+    func skydiveFullActionVocabulary() async throws {
+        var decoder = SkydiveCommandDecoder(width: 720, height: 506)
+
+        // 1. computer.clear & computer.rect are no-ops
+        #expect(try decoder.decode(["type": "computer.clear"]) == nil)
+        #expect(try decoder.decode(["type": "computer.rect", "x": 10, "y": 10, "width": 100, "height": 50]) == nil)
+
+        // 2. computer.click clamps to 0...(limit - 1), supports double-tap and right-click long-press
+        #expect(try decoder.decode(["type": "computer.click", "x": 720, "y": 506]) == .tapPoint(x: 719, y: 505))
+        #expect(try decoder.decode(["type": "computer.click", "x": 360, "y": 250, "count": 2]) == .doubleTapPoint(x: 360, y: 250))
+        #expect(try decoder.decode(["type": "computer.click", "x": 360, "y": 250, "button": "right"]) == .longPressPoint(x: 360, y: 250, duration: 0.65))
+
+        // 3. computer.drag preserves exact start/end coordinates (e.g. Control Center top-right pull-down)
+        let ccDrag = try decoder.decode([
+            "type": "computer.drag",
+            "from": ["x": 690, "y": 8],
+            "to": ["x": 690, "y": 260],
+            "duration": 0.4,
+        ])
+        #expect(ccDrag == .drag(fromX: 690, fromY: 8, toX: 690, toY: 260, duration: 0.4))
+
+        // 4. computer.hold + computer.release in place (< 8px) decodes to longPressPoint (never .swipe(.up))
+        #expect(try decoder.decode(["type": "computer.hold", "x": 200, "y": 300]) == nil)
+        let longPress = try decoder.decode(["type": "computer.release", "x": 203, "y": 302])
+        #expect(longPress == .longPressPoint(x: 200, y: 300, duration: 0.65))
+
+        // 5. computer.scroll horizontal does NOT fall back to command["y"] and keeps Y anchor fixed
+        let hScroll = try decoder.decode(["type": "computer.scroll", "x": 400, "y": 320, "dx": -200, "dy": 0])
+        if case let .drag(fromX, fromY, toX, toY, _) = hScroll {
+            #expect(fromY == 320 && toY == 320)
+            #expect(toX < fromX)
+        } else {
+            Issue.record("Expected horizontal .drag, got \(String(describing: hScroll))")
+        }
+
+        // 6. computer.scroll with only y coordinate (no dy) must NOT treat y as scroll delta
+        #expect(throws: LiveBrainError.self) {
+            _ = try decoder.decode(["type": "computer.scroll", "x": 400, "y": 320])
+        }
+
+        // 7. Special keys
+        let expectedKeys: [(String, SpecialKey)] = [
+            ("backspace", .backspace),
+            ("delete", .delete),
+            ("escape", .escape),
+            ("tab", .tab),
+            ("space", .space),
+            ("up", .up),
+            ("down", .down),
+            ("left", .left),
+            ("right", .right),
+        ]
+        for (raw, expected) in expectedKeys {
+            #expect(try decoder.decode(["type": "computer.press", "key": raw]) == .key(expected))
+        }
     }
 }
 

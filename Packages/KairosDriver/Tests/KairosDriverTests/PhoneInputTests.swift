@@ -94,3 +94,21 @@ private func inputReadyRunner() -> (PhoneActionRunner, PhoneFrame) {
         #expect(command == nil && runner.snapshot.inputs.isEmpty && runner.snapshot.status == .stopped)
     }
 }
+
+@Test @MainActor func longPressDeliversBeganSleepEndedAndValidatesDuration() async throws {
+    var events: [PhoneInputEvent] = []
+    var slept: [Double] = []
+    try await PhoneInputDelivery.deliver(
+        .longPress(x: 0.4, y: 0.6, duration: 0.65),
+        contextIsValid: { true },
+        send: { events.append($0) },
+        sleep: { slept.append($0) }
+    )
+    #expect(events == [
+        .touch(x: 0.4, y: 0.6, phase: .began),
+        .touch(x: 0.4, y: 0.6, phase: .ended),
+    ])
+    #expect(slept == [0.65])
+    #expect(PhoneAction.longPress(x: 0.5, y: 0.5, duration: 0.1).inputValidationError == "invalidLongPress")
+    #expect(PhoneAction.longPress(x: 0.5, y: 0.5, duration: 5.0).inputValidationError == "invalidLongPress")
+}

@@ -367,6 +367,7 @@ public actor AgentLoop {
                     guard trust.permits(action) else { return .lookAgain(afterTouching: touchedPhone) }
                     if let problem = observation.problem(with: action) {
                         record(CompletedStep(action: action, outcome: "failed: \(problem)"), for: turn.assignmentID)
+                        await model.recordActionOutcome(action, succeeded: false, errorCode: "invalid_target")
                         return .lookAgain(afterTouching: touchedPhone)
                     }
                     if let risk = announcedRisk {
@@ -479,13 +480,13 @@ public actor AgentLoop {
 
     private func needsRestOfSentence(_ action: Action, on observation: Observation, heard: String) -> Bool {
         switch action {
-        case .done, .say, .confirm, .type, .enter:
+        case .done, .say, .confirm, .type, .enter, .key:
             return true
-        case .wait, .swipe, .home:
+        case .wait, .swipe, .drag, .home:
             return false
         case .open(let app):
             return Transcript.endsInside(heard, name: app)
-        case .tap, .tapPoint:
+        case .tap, .tapPoint, .doubleTapPoint, .longPressPoint:
             guard let target = observation.target(of: action) else { return false }
             return Transcript.endsInside(heard, name: target.label)
         }
@@ -520,23 +521,34 @@ public actor AgentLoop {
             } else {
                 try await phone.perform(taps: actions, decidedFrom: observation)
             }
+        } catch let recoverable as RecoverableActionError {
+            for action in actions {
+                record(CompletedStep(action: action, target: target(action), outcome: "recoverable[\(recoverable.code)]: \(recoverable.message)"), for: turn.assignmentID)
+                await model.recordActionOutcome(action, succeeded: false, errorCode: recoverable.code)
+            }
+            return
         } catch {
             if Task.isCancelled {
                 unsettledSince = clock.now()
                 for action in actions {
                     record(CompletedStep(action: action, target: target(action), outcome: "interrupted; it may not have happened"), for: turn.assignmentID)
+                    await model.recordActionOutcome(action, succeeded: false, errorCode: "cancelled")
                 }
                 throw CancellationError()
             }
             let failure = TaskFailure.phone(TaskFailure.describe(error))
             for action in actions {
                 record(CompletedStep(action: action, target: target(action), outcome: "failed: \(failure.detail)"), for: turn.assignmentID)
+                await model.recordActionOutcome(action, succeeded: false, errorCode: "execution_failed")
             }
             throw failure
         }
         unsettledSince = clock.now()
         if case .open? = actions.last { lastTouchDrewItsScreen = true } else { lastTouchDrewItsScreen = false }
-        for action in actions { record(CompletedStep(action: action, target: target(action)), for: turn.assignmentID) }
+        for action in actions {
+            record(CompletedStep(action: action, target: target(action)), for: turn.assignmentID)
+            await model.recordActionOutcome(action, succeeded: true, errorCode: nil)
+        }
         turn.metrics.actions += actions.count
         if turn.firstPerformedAt == nil { turn.firstPerformedAt = clock.now() }
         try Task.checkCancellation()

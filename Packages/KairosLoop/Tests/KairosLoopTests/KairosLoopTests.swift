@@ -1,4 +1,8 @@
 import Foundation
+#if canImport(CoreGraphics) && canImport(ImageIO)
+import CoreGraphics
+import ImageIO
+#endif
 import KairosBrain
 import Testing
 @testable import KairosLoop
@@ -300,5 +304,127 @@ struct KairosLoopTests {
         #expect(metrics?.outcome == .done)
         #expect(metrics?.actions == 30)
         #expect(metrics?.modelCalls == 31)
+    }
+
+    @Test("PixelDiffScreenSettling waits while frames animate and settles once consecutive frames match")
+    func pixelDiffScreenSettlingWaitsForAnimation() async throws {
+        func solidPNG(gray: UInt8) -> Data {
+            #if canImport(CoreGraphics) && canImport(ImageIO)
+            var bytes = [UInt8](repeating: gray, count: 16 * 16)
+            let colorSpace = CGColorSpaceCreateDeviceGray()
+            let data = NSMutableData()
+            bytes.withUnsafeMutableBytes { raw in
+                if let ctx = CGContext(
+                    data: raw.baseAddress,
+                    width: 16,
+                    height: 16,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 16,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.none.rawValue
+                ), let image = ctx.makeImage(),
+                   let dest = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) {
+                    CGImageDestinationAddImage(dest, image, nil)
+                    CGImageDestinationFinalize(dest)
+                }
+            }
+            return data as Data
+            #else
+            return Data([gray])
+            #endif
+        }
+
+        let frameA = solidPNG(gray: 20)
+        let frameB = solidPNG(gray: 140)
+        let frameC = solidPNG(gray: 220)
+        let frameC2 = solidPNG(gray: 221)
+
+        if let diffAB = PixelDiffScreenSettling.meanAbsoluteDifference(between: frameA, and: frameB),
+           let diffCC = PixelDiffScreenSettling.meanAbsoluteDifference(between: frameC, and: frameC2) {
+            #expect(diffAB > 0.3)
+            #expect(diffCC < 0.01)
+        }
+
+        actor SequencePhone: PhoneControl {
+            let frames: [Data]
+            var index = 0
+            init(frames: [Data]) { self.frames = frames }
+            func observe(includeImage: Bool) async throws -> Observation {
+                let data = frames[min(index, frames.count - 1)]
+                index += 1
+                return Observation(jpeg: data, width: 720, height: 506, elements: [])
+            }
+            func perform(_ action: Action, decidedFrom observation: Observation) async throws {}
+        }
+
+        let phone = SequencePhone(frames: [frameA, frameB, frameC, frameC2])
+        let clock = MutableClock(sleepUnitNs: 1_000_000)
+        let settling = PixelDiffScreenSettling(timeout: 2.0, pollInterval: 0.1, initialDelay: 0.05)
+        let settled = try await settling.settledLook(phone: phone, clock: clock)
+        #expect(settled.jpeg == frameC2)
+        #expect(await phone.index == 4)
+    }
+
+    @Test("AgentLoop reports per-action outcomes and survives RecoverableActionError without crashing")
+    func agentLoopReportsOutcomesAndSurvivesRecoverableError() async {
+        actor OutcomeTrackingModel: ActionModel {
+            nonisolated let name = "outcome-tracking"
+            private(set) var outcomes: [(Action, Bool, String?)] = []
+            private var callCount = 0
+
+            func recordActionOutcome(_ action: Action, succeeded: Bool, errorCode: String?) async {
+                outcomes.append((action, succeeded, errorCode))
+            }
+
+            nonisolated func actions(for request: ModelRequest) -> AsyncThrowingStream<ModelEvent, Error> {
+                AsyncThrowingStream { continuation in
+                    Task {
+                        let step = await self.nextStep()
+                        if step == 1 {
+                            continuation.yield(.action(.type(text: "微信")))
+                        } else {
+                            continuation.yield(.action(.done(summary: "recovered")))
+                        }
+                        continuation.yield(.finished(ModelTiming(firstTokenMs: 1, firstActionMs: 1, totalMs: 2)))
+                        continuation.finish()
+                    }
+                }
+            }
+
+            private func nextStep() -> Int {
+                callCount += 1
+                return callCount
+            }
+        }
+
+        actor RecoverablePhone: PhoneControl {
+            func observe(includeImage: Bool) async throws -> Observation {
+                Observation(jpeg: Data([0xFF]), width: 393, height: 852, elements: [])
+            }
+            func perform(_ action: Action, decidedFrom observation: Observation) async throws {
+                if case .type(let text) = action, !text.utf8.allSatisfy({ (32...126).contains($0) }) {
+                    throw RecoverableActionError(code: "non_ascii_unsupported", message: "Use pinyin")
+                }
+            }
+        }
+
+        let phone = RecoverablePhone()
+        let model = OutcomeTrackingModel()
+        let clock = MutableClock(sleepUnitNs: 1_000_000)
+        let loop = AgentLoop(
+            phone: phone,
+            model: model,
+            config: AgentLoopConfig(outcomePause: 0.01, settling: InstantSettling(), startsWhileSpeaking: false),
+            clock: clock
+        )
+
+        var iterator = loop.metrics.makeAsyncIterator()
+        await loop.handle(utterance: "输入微信")
+        let metrics = await iterator.next()
+        #expect(metrics?.outcome == .done)
+        let outcomes = await model.outcomes
+        #expect(outcomes.count == 1)
+        #expect(outcomes[0].1 == false)
+        #expect(outcomes[0].2 == "non_ascii_unsupported")
     }
 }

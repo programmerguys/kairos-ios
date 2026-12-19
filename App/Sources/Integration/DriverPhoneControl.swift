@@ -79,6 +79,21 @@ final class DriverPhoneControl: PhoneControl {
             onTouch?()
             return
         }
+        if case .key(let special) = action, let buttons = driver as? PhoneHardwareButtons {
+            guard driver.state.isReady, driver.inputReady else { throw PhoneControlError.notReady }
+            try await buttons.pressKey(special)
+            feedback.began(at: Date())
+            onTouch?()
+            return
+        }
+        if case .type(let text) = action {
+            try await performTextInput(text, driver: driver, decidedOn: decidedOn)
+            return
+        }
+        if case .open(let app) = action {
+            try await performOpenAppViaSpotlight(app, driver: driver)
+            return
+        }
         for step in try Self.phoneActions(for: action, on: observation) {
             if case .wait(let seconds) = step {
                 try await Task.sleep(for: .seconds(seconds))
@@ -95,6 +110,88 @@ final class DriverPhoneControl: PhoneControl {
         }
     }
 
+    private func performTextInput(
+        _ rawText: String,
+        driver: any PhoneControlDriver,
+        decidedOn: PhoneScreenSize
+    ) async throws {
+        let normalized = rawText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let nonNewlineBytes = normalized.utf8.filter { $0 != 0x0A }
+        guard nonNewlineBytes.allSatisfy({ (32...126).contains($0) }) else {
+            throw RecoverableActionError(
+                code: "non_ascii_unsupported",
+                message: "US HID keyboard only accepts ASCII; type ASCII pinyin and tap the Chinese candidate bar, or use Spotlight."
+            )
+        }
+        let segments = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+        for (idx, segment) in segments.enumerated() {
+            if !segment.isEmpty {
+                var rest = segment
+                while !rest.isEmpty {
+                    let chunk = String(rest.prefix(32))
+                    rest = rest.dropFirst(32)
+                    guard driver.state.isReady, driver.inputReady else { throw PhoneControlError.notReady }
+                    guard driver.currentScreenSize == decidedOn else { throw PhoneControlError.geometryChanged }
+                    try await PhoneInputDelivery.deliver(
+                        .typeText(chunk),
+                        contextIsValid: { driver.state.isReady && driver.inputReady && driver.currentScreenSize == decidedOn },
+                        send: { try await driver.send($0) }
+                    )
+                    feedback.began(at: Date())
+                    onTouch?()
+                }
+            }
+            if idx < segments.count - 1, let buttons = driver as? PhoneHardwareButtons {
+                guard driver.state.isReady, driver.inputReady else { throw PhoneControlError.notReady }
+                try await buttons.pressReturn()
+                feedback.began(at: Date())
+                onTouch?()
+            }
+        }
+    }
+
+    private func performOpenAppViaSpotlight(_ app: String, driver: any PhoneControlDriver) async throws {
+        guard driver.state.isReady, driver.inputReady else { throw PhoneControlError.notReady }
+        if let buttons = driver as? PhoneHardwareButtons {
+            try await buttons.pressHome()
+            feedback.began(at: Date())
+            onTouch?()
+            try await Task.sleep(for: .milliseconds(450))
+        }
+        guard driver.state.isReady, driver.inputReady else { throw PhoneControlError.notReady }
+        let spotlightSwipe = PhoneAction.swipe(fromX: 0.5, fromY: 0.30, toX: 0.5, toY: 0.77, duration: 0.35)
+        try await PhoneInputDelivery.deliver(
+            spotlightSwipe,
+            contextIsValid: { driver.state.isReady && driver.inputReady },
+            send: { try await driver.send($0) }
+        )
+        feedback.began(at: Date())
+        onTouch?()
+        try await Task.sleep(for: .milliseconds(450))
+        let trimmed = app.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.allSatisfy({ (32...126).contains($0) }) else {
+            return
+        }
+        var rest = Substring(trimmed)
+        while !rest.isEmpty {
+            let chunk = String(rest.prefix(32))
+            rest = rest.dropFirst(32)
+            try await PhoneInputDelivery.deliver(
+                .typeText(chunk),
+                contextIsValid: { driver.state.isReady && driver.inputReady },
+                send: { try await driver.send($0) }
+            )
+            feedback.began(at: Date())
+            onTouch?()
+        }
+        try await Task.sleep(for: .milliseconds(350))
+        if let buttons = driver as? PhoneHardwareButtons {
+            try await buttons.pressReturn()
+            feedback.began(at: Date())
+            onTouch?()
+        }
+    }
+
     // MARK: Mapping (pure, unit-testable)
 
     /// Brain action (screen points of the observation) -> driver actions (fractions in [0, 1)).
@@ -104,16 +201,37 @@ final class DriverPhoneControl: PhoneControl {
         switch action {
         case .tapPoint(let x, let y):
             return [.tap(x: clamp(x / w), y: clamp(y / h))]
+        case .doubleTapPoint(let x, let y):
+            let fx = clamp(x / w), fy = clamp(y / h)
+            return [.tap(x: fx, y: fy), .wait(seconds: 0.08), .tap(x: fx, y: fy)]
+        case .longPressPoint(let x, let y, let duration):
+            return [.longPress(x: clamp(x / w), y: clamp(y / h), duration: min(3.0, max(0.3, duration)))]
+        case .drag(let fromX, let fromY, let toX, let toY, let duration):
+            let fx = clamp(fromX / w), fy = clamp(fromY / h)
+            var tx = clamp(toX / w), ty = clamp(toY / h)
+            if fx == tx && fy == ty {
+                tx = clamp(fx + 0.005)
+            }
+            return [.swipe(fromX: fx, fromY: fy, toX: tx, toY: ty, duration: min(1.0, max(0.2, duration)))]
         case .tap(let index):
             guard let element = observation.element(index) else { throw Failure.unsupported("元素 #\(index)") }
             return [.tap(x: clamp(element.centerX / w), y: clamp(element.centerY / h))]
         case .type(let text):
-            guard text.utf8.allSatisfy({ (32...126).contains($0) }) else { throw Failure.unsupported("非 ASCII 文本输入") }
+            let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            let asciiOnly = normalized.utf8.filter { $0 != 0x0A }
+            guard asciiOnly.allSatisfy({ (32...126).contains($0) }) else {
+                throw RecoverableActionError(
+                    code: "non_ascii_unsupported",
+                    message: "US HID keyboard only accepts ASCII; type ASCII pinyin and tap the Chinese candidate bar, or use Spotlight."
+                )
+            }
             var chunks: [PhoneAction] = []
-            var rest = Substring(text)
-            while !rest.isEmpty {
-                chunks.append(.typeText(String(rest.prefix(32))))
-                rest = rest.dropFirst(32)
+            for segment in normalized.split(separator: "\n", omittingEmptySubsequences: true) {
+                var rest = segment
+                while !rest.isEmpty {
+                    chunks.append(.typeText(String(rest.prefix(32))))
+                    rest = rest.dropFirst(32)
+                }
             }
             return chunks
         case .swipe(let direction):
@@ -128,6 +246,8 @@ final class DriverPhoneControl: PhoneControl {
             return [.wait(seconds: max(0, seconds))]
         case .enter:
             throw Failure.unsupported("回车键")
+        case .key(let special):
+            throw Failure.unsupported("功能键 \(special.rawValue)")
         case .home:
             throw Failure.unsupported("回到主屏幕")
         case .open(let app):

@@ -27,7 +27,8 @@ extension Observation {
     func target(of action: Action) -> ScreenElement? {
         switch action {
         case .tap(let index): element(index)
-        case .tapPoint(let x, let y): element(atX: x, y: y)
+        case .tapPoint(let x, let y), .doubleTapPoint(let x, let y), .longPressPoint(let x, let y, _):
+            element(atX: x, y: y)
         default: nil
         }
     }
@@ -54,6 +55,14 @@ extension Observation {
             "there is no element \(index) on the screen"
         case .tapPoint(let x, let y) where x < 0 || y < 0 || x > width || y > height:
             "the point is off the screen"
+        case .doubleTapPoint(let x, let y) where x < 0 || y < 0 || x > width || y > height:
+            "the point is off the screen"
+        case .longPressPoint(let x, let y, _) where x < 0 || y < 0 || x > width || y > height:
+            "the point is off the screen"
+        case .drag(let fromX, let fromY, let toX, let toY, _)
+            where fromX < 0 || fromY < 0 || fromX > width || fromY > height
+                || toX < 0 || toY < 0 || toX > width || toY > height:
+            "the drag endpoint is off the screen"
         default:
             nil
         }
@@ -68,7 +77,7 @@ enum ScreenTrust: Equatable {
     func permits(_ action: Action) -> Bool {
         switch (self, action) {
         case (.asObserved, _): true
-        case (.focusOnly, .type), (.focusOnly, .enter): true
+        case (.focusOnly, .type), (.focusOnly, .enter), (.focusOnly, .key): true
         default: false
         }
     }
@@ -77,9 +86,9 @@ enum ScreenTrust: Equatable {
         switch action {
         case .wait, .confirm, .say, .done:
             return self
-        case .type:
+        case .type, .key:
             return .focusOnly
-        case .enter, .swipe, .home, .open:
+        case .enter, .swipe, .drag, .longPressPoint, .doubleTapPoint, .home, .open:
             return .unknown
         case .tap(let index):
             guard let element = observation.element(index) else { return .unknown }

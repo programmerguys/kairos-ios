@@ -87,12 +87,29 @@ public enum SwipeDirection: String, Sendable, Codable, CaseIterable {
     case up, down, left, right
 }
 
+/// Non-printable editing and navigation keys mapped directly to USB HID usages (`NativeKeyboardMap`).
+public enum SpecialKey: String, Sendable, Codable, CaseIterable {
+    case backspace
+    case delete
+    case escape
+    case tab
+    case space
+    case up
+    case down
+    case left
+    case right
+}
+
 /// One step decided by a model.
 public enum Action: Sendable, Equatable {
     case tap(element: Int)
     case tapPoint(x: Double, y: Double)
+    case doubleTapPoint(x: Double, y: Double)
+    case longPressPoint(x: Double, y: Double, duration: Double)
+    case drag(fromX: Double, fromY: Double, toX: Double, toY: Double, duration: Double)
     case type(text: String)
     case enter
+    case key(SpecialKey)
     case swipe(SwipeDirection)
     case home
     case open(app: String)
@@ -192,10 +209,28 @@ public enum ModelEvent: Sendable, Equatable {
     case finished(ModelTiming)
 }
 
+/// Recoverable action failure that should be reported back to the model without terminating the loop.
+public struct RecoverableActionError: Error, LocalizedError, Sendable, Equatable {
+    public let code: String
+    public let message: String
+
+    public init(code: String, message: String) {
+        self.code = code
+        self.message = message
+    }
+
+    public var errorDescription: String? { message }
+}
+
 /// A model that turns one look at the screen into the next actions.
 public protocol ActionModel: Sendable {
     var name: String { get }
     func actions(for request: ModelRequest) -> AsyncThrowingStream<ModelEvent, Error>
+    func recordActionOutcome(_ action: Action, succeeded: Bool, errorCode: String?) async
+}
+
+public extension ActionModel {
+    func recordActionOutcome(_ action: Action, succeeded: Bool, errorCode: String?) async {}
 }
 
 // MARK: - Speech
