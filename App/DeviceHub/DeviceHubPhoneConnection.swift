@@ -36,6 +36,12 @@ import UniformTypeIdentifiers
 @_silgen_name("dh_set_diagnostic_callback")
 private func dh_set_diagnostic_callback(_ callback: (@convention(c) (UInt8, UnsafePointer<CChar>?) -> Void)?)
 
+@_silgen_name("dh_pointer_move")
+private func dh_pointer_move(_ x: UInt16, _ y: UInt16) -> Int32
+
+@_silgen_name("dh_pointer_highlight")
+private func dh_pointer_highlight(_ x: UInt16, _ y: UInt16, _ w: UInt16, _ h: UInt16) -> Int32
+
 private enum DeviceHubFFIDiagnosticsBridge {
     private static let installed: Bool = {
         dh_set_diagnostic_callback { level, cMessage in
@@ -252,6 +258,86 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         try await session.command(.keyTap(deviceKey, modifiers: []))
         lastHIDDispatchedAt = Date()
         onHIDCommandSent?()
+    }
+
+    /// Moves the virtual HID pointer to a normalized coordinate in `[0, 1]` displayed screen space.
+    /// Gracefully no-ops if no session is active or iOS rejects the virtual mouse descriptor.
+    @discardableResult
+    func movePointer(normalizedX: Double, normalizedY: Double) -> Bool {
+        guard state.isReady, driver.session != nil else { return false }
+        let (x16, y16) = normalizedToNativePointerU16(x: normalizedX, y: normalizedY)
+        let rc = dh_pointer_move(x16, y16)
+        if rc == 0 {
+            KairosLog.debug(.device, source: "DeviceHub", "HID pointer move", metadata: [
+                "nx": String(format: "%.3f", normalizedX),
+                "ny": String(format: "%.3f", normalizedY),
+                "u16": "\(x16),\(y16)"
+            ])
+            return true
+        }
+        return false
+    }
+
+    /// Traces a brief virtual HID pointer highlight around a normalized rect `[0, 1]` and settles on its center.
+    @discardableResult
+    func highlightPointer(normalizedX: Double, normalizedY: Double, normalizedWidth: Double, normalizedHeight: Double) -> Bool {
+        guard state.isReady, driver.session != nil else { return false }
+        let x0 = min(1, max(0, normalizedX))
+        let y0 = min(1, max(0, normalizedY))
+        let x1 = min(1, max(x0, normalizedX + max(0, normalizedWidth)))
+        let y1 = min(1, max(y0, normalizedY + max(0, normalizedHeight)))
+        let (p0x, p0y) = normalizedToNativePointerU16(x: x0, y: y0)
+        let (p1x, p1y) = normalizedToNativePointerU16(x: x1, y: y1)
+        let minX = min(p0x, p1x)
+        let minY = min(p0y, p1y)
+        let w16 = max(p0x, p1x) &- minX
+        let h16 = max(p0y, p1y) &- minY
+        let rc = dh_pointer_highlight(minX, minY, w16, h16)
+        if rc == 0 {
+            KairosLog.debug(.device, source: "DeviceHub", "HID pointer highlight", metadata: [
+                "rect": String(format: "%.2f,%.2f %.2fx%.2f", x0, y0, x1 - x0, y1 - y0)
+            ])
+            return true
+        }
+        return false
+    }
+
+    private func normalizedToNativePointerU16(x: Double, y: Double) -> (UInt16, UInt16) {
+        let clampedX = min(1, max(0, x))
+        let clampedY = min(1, max(0, y))
+        guard let frame = driver.latestFrame else {
+            return (
+                UInt16((clampedX * Double(UInt16.max)).rounded()),
+                UInt16((clampedY * Double(UInt16.max)).rounded())
+            )
+        }
+        let meta = frame.metadata
+        let nativeTarget = Self.nativePortraitSize(for: meta.pixelSize, orientation: meta.orientation)
+        let oriented = meta.orientation.orientedSize(for: nativeTarget)
+        let viewport = Viewport(
+            origin: Point2D(x: 0, y: 0),
+            size: Size2D(width: Double(max(1, oriented.width)), height: Double(max(1, oriented.height)))
+        )
+        let nativePoint: TargetPixelPoint
+        if let mapped = RemoteCoordinateMapper.map(
+            Point2D(x: clampedX * viewport.size.width, y: clampedY * viewport.size.height),
+            in: viewport,
+            targetPixels: nativeTarget,
+            orientation: meta.orientation
+        ) {
+            nativePoint = mapped.point
+        } else {
+            nativePoint = TargetPixelPoint(
+                x: clampedX * Double(max(1, nativeTarget.width - 1)),
+                y: clampedY * Double(max(1, nativeTarget.height - 1))
+            )
+        }
+        let normX = min(1, max(0, nativePoint.x / Double(max(1, nativeTarget.width - 1))))
+        let normY = min(1, max(0, nativePoint.y / Double(max(1, nativeTarget.height - 1))))
+        return (
+            UInt16((normX * Double(UInt16.max)).rounded()),
+            UInt16((normY * Double(UInt16.max)).rounded())
+        )
     }
 
     nonisolated static func describeInput(_ event: PhoneInputEvent, width: Int, height: Int) -> String {

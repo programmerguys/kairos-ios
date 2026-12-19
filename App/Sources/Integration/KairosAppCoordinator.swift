@@ -47,6 +47,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     @Published private(set) var fishAudioSentenceBuffering = true
     @Published private(set) var isAutoScreenRecordingEnabled = false
     @Published private(set) var isCurrentlyRecordingScreen = false
+    @Published private(set) var isPiPAnnotationEnabled = true
     @Published private(set) var todayTotalCostUSD: Double = 0
     @Published private(set) var sessionTotalCostUSD: Double = 0
     @Published private(set) var recentCostEntries: [KairosCostLedgerEntry] = []
@@ -97,7 +98,16 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     private let renderer = SkydiveRenderer(width: 886, height: 1920)
     private let listener = KairosSpeechListener()
     private let island = KairosLiveActivityController()
+    private let pip = KairosPiPController()
+    private var lastHighlightRegion: PiPHighlightRegion?
+    private var lastAnnotationText = ""
+    private var lastAnnotationBadge = "Kairos"
+    private var lastAnnotationUrgent = false
     private var mixer = PCMBypassMixer(targetRate: 48_000)
+
+    #if os(iOS)
+    var pipDisplayLayer: AVSampleBufferDisplayLayer { pip.displayLayer }
+    #endif
 
     private var loop: AgentLoop?
     private var liveModel: LiveBrainActionModel?
@@ -164,9 +174,18 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     /// Called when SwiftUI `scenePhase` changes. Reconnects loopback silently on foreground resume
     /// if paired, not manually disconnected, and currently dropped.
     func handleScenePhaseChange(_ phase: ScenePhase) {
-        guard didBootstrap, phase == .active else { return }
-        Task { [weak self] in
-            await self?.autoConnectIfEligible(trigger: .foreground)
+        guard didBootstrap else { return }
+        switch phase {
+        case .active:
+            Task { [weak self] in
+                await self?.autoConnectIfEligible(trigger: .foreground)
+            }
+        case .background:
+            if sessionActive && isPiPAnnotationEnabled {
+                pip.startIfPossible()
+            }
+        default:
+            break
         }
     }
 
@@ -174,8 +193,9 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     /// releases `RTCAudioSession` + `AVAudioSession` immediately so other apps (e.g. WeChat IME)
     /// regain the microphone, dismisses all Live Activities within 0.8s, and stops any embedded tunnel.
     func handleAppWillTerminate() {
-        KairosLog.info(.loop, source: "Coordinator", "App will terminate: releasing audio, Live Activity & tunnel")
+        KairosLog.info(.loop, source: "Coordinator", "App will terminate: releasing audio, PiP, Live Activity & tunnel")
         sessionActive = false
+        pip.stopSynchronouslyForTermination()
         listener.stop()
         skydiveTransport?.teardownSynchronously()
         SkydiveWebRTCTransport.releaseSystemAudioSessionOnExit()
@@ -245,6 +265,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         pumps.removeAll()
         screenPump?.cancel()
         screenPump = nil
+        pip.stop()
         skydiveTransport?.teardownSynchronously()
         skydiveTransport = nil
         Task {
@@ -261,6 +282,9 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             try? audioSessionDeactivate()
         }
         finishRecording()
+        pip.stop()
+        lastHighlightRegion = nil
+        lastAnnotationText = ""
         island.end(KairosLiveActivityController.contentState(for: .idle, brainName: selectedBrain.displayName, heard: ""))
         sessionPhase = .idle
         audioLevel = 0
@@ -376,6 +400,13 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         defaults.set(enabled, forKey: Keys.record)
         if !enabled { finishRecording() }
         hint(enabled ? "开启后，下一次操作手机时自动录屏" : "已关闭自动录屏")
+    }
+
+    func setPiPAnnotationEnabled(_ enabled: Bool) {
+        isPiPAnnotationEnabled = enabled
+        defaults.set(enabled, forKey: Keys.pipAnnotation)
+        pip.setEnabled(enabled)
+        hint(enabled ? "已开启画中画标注浮窗" : "已关闭画中画标注浮窗")
     }
 
     func exportCostLedgerJSONL() -> String {
@@ -765,6 +796,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
                     await self.liveModel?.syncViewport(observationWidth: w, observationHeight: h)
                 }
                 await transport.pushScreen(frame.image, at: frame.receivedAt)
+                self.pip.updateScreenshot(frame.image)
             }
         }
     }
@@ -813,8 +845,10 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             guard ok, sessionActive else { return }
             if let frame = deviceHub?.latestImage, let transport = skydiveTransport {
                 await transport.pushScreen(frame.image, at: frame.receivedAt)
+                self.pip.updateScreenshot(frame.image)
             }
             setPhase(.listening)
+            activatePiPForSession()
             hint("Skydive 已连通，请说话")
         } else {
             do {
@@ -827,6 +861,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
                 try await listener.start()
                 mixer = PCMBypassMixer(targetRate: listener.sampleRate)
                 setPhase(.listening)
+                activatePiPForSession()
                 island.start(KairosLiveActivityController.contentState(for: .listening, brainName: selectedBrain.displayName, heard: ""))
                 hint("会话已启动")
             } catch {
@@ -866,6 +901,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         Task { await loop?.stop(); await tts.stop() }
         listener.stopPlayback()
         finishRecording()
+        pip.stop()
         audioLevel = 0
         setPhase(.paused)
         hint("已暂停")
@@ -886,6 +922,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     private func makeModel(for id: KairosBrainID) -> any ActionModel {
         screenPump?.cancel()
         screenPump = nil
+        pip.stop()
         skydiveTransport = nil
         let side: @Sendable (LiveBrainSideEvent) -> Void = { [weak self] event in
             Task { @MainActor in self?.handle(event) }
@@ -986,7 +1023,10 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             self?.tapSuppressedUntil = Date().addingTimeInterval(0.3)
             Task { await self?.audioSession.notifyScreenTap() }
         }
-        phone.onFrame = { [weak self] image, time in self?.recordFrame(image, at: time) }
+        phone.onFrame = { [weak self] image, time in
+            self?.pip.updateScreenshot(image)
+            self?.recordFrame(image, at: time)
+        }
     }
 
     private var tapSuppressedUntil = Date.distantPast
@@ -1034,6 +1074,38 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         withAnimation(KairosMotion.calmTransition) { sessionPhase = phase }
         let heard: String = if case .confirming = phase { "" } else { lastHeard }
         island.update(KairosLiveActivityController.contentState(for: phase, brainName: selectedBrain.displayName, heard: heard))
+        if sessionActive && isPiPAnnotationEnabled {
+            let body = lastAnnotationText.isEmpty ? phase.statusLine : lastAnnotationText
+            pip.update(
+                state: PiPAnnotationState(
+                    statusBadge: "Kairos · \(phase.statusLine)",
+                    text: body,
+                    highlightRegion: lastHighlightRegion,
+                    isUrgent: phase.isConfirming || lastAnnotationUrgent,
+                    footerText: selectedBrain.displayName
+                ),
+                screenshot: deviceHub?.latestImage?.image
+            )
+        }
+    }
+
+    private func activatePiPForSession() {
+        guard isPiPAnnotationEnabled else { return }
+        lastHighlightRegion = nil
+        lastAnnotationText = ""
+        lastAnnotationBadge = "Kairos · 聆听中"
+        lastAnnotationUrgent = false
+        pip.setEnabled(true)
+        pip.activate(
+            state: PiPAnnotationState(
+                statusBadge: "Kairos · 聆听中",
+                text: "已连通，退到后台可悬浮显示实时标注与红框",
+                highlightRegion: nil,
+                isUrgent: false,
+                footerText: selectedBrain.displayName
+            ),
+            screenshot: deviceHub?.latestImage?.image
+        )
     }
 
     /// Native voice is spoken by the realtime brain itself; on-device / Fish Audio speak the text.
@@ -1088,13 +1160,82 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         case .annotation(let text, let kind):
             KairosLog.info(.brain, source: "Coordinator", "Annotation (\(kind.rawValue)): \(text)")
             lastHeard = text
+            lastAnnotationText = text
+            lastAnnotationUrgent = kind.needsAlertBanner
+            let badge: String = switch kind {
+            case .label: "Kairos · 标注"
+            case .reply: "Kairos · 回复"
+            case .help: "Kairos · 需要协助"
+            case .done: "Kairos · 已完成"
+            }
+            lastAnnotationBadge = badge
             guard sessionActive else { return }
             let duration: Double = kind.needsAlertBanner ? 6.0 : 3.0
             hint(text, duration: duration)
+            if isPiPAnnotationEnabled {
+                pip.update(
+                    state: PiPAnnotationState(
+                        statusBadge: badge,
+                        text: text,
+                        highlightRegion: lastHighlightRegion,
+                        isUrgent: kind.needsAlertBanner,
+                        footerText: selectedBrain.displayName
+                    ),
+                    screenshot: deviceHub?.latestImage?.image
+                )
+            }
             if !sessionPhase.isConfirming {
                 island.pushAnnotation(
                     text: text,
                     kind: kind,
+                    phase: sessionPhase,
+                    brainName: selectedBrain.displayName
+                )
+            }
+        case .screenHighlight(let region, let label):
+            guard sessionActive else { return }
+            let pipRegion = PiPHighlightRegion(
+                x: region.x,
+                y: region.y,
+                width: region.width,
+                height: region.height
+            )
+            lastHighlightRegion = pipRegion
+            if let label, !label.isEmpty {
+                lastAnnotationText = label
+                lastHeard = label
+            }
+            // 1) Virtual HID pointer highlight (gracefully no-ops if unavailable)
+            if region.isPoint {
+                deviceHub?.movePointer(normalizedX: region.centerX, normalizedY: region.centerY)
+            } else {
+                deviceHub?.highlightPointer(
+                    normalizedX: region.x,
+                    normalizedY: region.y,
+                    normalizedWidth: region.width,
+                    normalizedHeight: region.height
+                )
+            }
+            // 2) PiP local red-box crop + Chinese text overlay
+            if isPiPAnnotationEnabled {
+                let text = (label?.isEmpty == false ? label! : nil)
+                    ?? (lastAnnotationText.isEmpty ? sessionPhase.statusLine : lastAnnotationText)
+                pip.update(
+                    state: PiPAnnotationState(
+                        statusBadge: label != nil ? "Kairos · 指示区域" : lastAnnotationBadge,
+                        text: text,
+                        highlightRegion: pipRegion,
+                        isUrgent: true,
+                        footerText: selectedBrain.displayName
+                    ),
+                    screenshot: deviceHub?.latestImage?.image
+                )
+            }
+            // 3) Live Activity update if a label accompanied the highlight
+            if let label, !label.isEmpty, !sessionPhase.isConfirming {
+                island.pushAnnotation(
+                    text: label,
+                    kind: .label,
                     phase: sessionPhase,
                     brainName: selectedBrain.displayName
                 )
@@ -1135,6 +1276,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         pumps.removeAll()
         screenPump?.cancel()
         screenPump = nil
+        pip.stop()
         Task {
             await activeLoop?.stop()
             await live?.shutdown()
@@ -1329,6 +1471,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         static let rate = "kairos.ttsRate"
         static let buffering = "kairos.fishBuffering"
         static let record = "kairos.autoRecord"
+        static let pipAnnotation = "kairos.pipAnnotation"
         static let localEndpoint = "kairos.localQwen.endpoint"
         static func todayCost(_ day: String) -> String { "kairos.cost.\(day)" }
     }
@@ -1347,6 +1490,8 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         if defaults.object(forKey: Keys.rate) != nil { localTTSSpeechRate = defaults.double(forKey: Keys.rate) }
         if defaults.object(forKey: Keys.buffering) != nil { fishAudioSentenceBuffering = defaults.bool(forKey: Keys.buffering) }
         isAutoScreenRecordingEnabled = defaults.bool(forKey: Keys.record)
+        isPiPAnnotationEnabled = defaults.object(forKey: Keys.pipAnnotation) == nil ? true : defaults.bool(forKey: Keys.pipAnnotation)
+        pip.setEnabled(isPiPAnnotationEnabled)
         todayTotalCostUSD = defaults.double(forKey: Keys.todayCost(Self.dayStamp()))
     }
 

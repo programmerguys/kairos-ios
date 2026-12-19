@@ -361,6 +361,9 @@ public protocol KairosViewModelProtocol: ObservableObject {
     var isAutoScreenRecordingEnabled: Bool { get }
     var isCurrentlyRecordingScreen: Bool { get }
 
+    // Cross-app Picture-in-Picture annotation floating window
+    var isPiPAnnotationEnabled: Bool { get }
+
     // Cost ledger
     var todayTotalCostUSD: Double { get }
     var sessionTotalCostUSD: Double { get }
@@ -395,6 +398,7 @@ public protocol KairosViewModelProtocol: ObservableObject {
     func setLocalTTSSpeechRate(_ rate: Double)
     func setFishAudioSentenceBuffering(_ enabled: Bool)
     func setAutoScreenRecording(_ enabled: Bool)
+    func setPiPAnnotationEnabled(_ enabled: Bool)
     func exportCostLedgerJSONL() -> String
     func saveAPIKey(_ rawKey: String, for slotID: String)
     func deleteAPIKey(for slotID: String)
@@ -439,6 +443,7 @@ public final class MockKairosViewModel: KairosViewModelProtocol {
 
     @Published public var isAutoScreenRecordingEnabled: Bool
     @Published public var isCurrentlyRecordingScreen: Bool
+    @Published public var isPiPAnnotationEnabled: Bool
 
     @Published public var todayTotalCostUSD: Double
     @Published public var sessionTotalCostUSD: Double
@@ -491,6 +496,7 @@ public final class MockKairosViewModel: KairosViewModelProtocol {
         self.fishAudioSentenceBuffering = true
         self.isAutoScreenRecordingEnabled = false
         self.isCurrentlyRecordingScreen = false
+        self.isPiPAnnotationEnabled = true
         self.todayTotalCostUSD = 0.42
         self.sessionTotalCostUSD = 0.08
         self.recentCostEntries = [
@@ -617,6 +623,10 @@ public final class MockKairosViewModel: KairosViewModelProtocol {
     public func setAutoScreenRecording(_ enabled: Bool) {
         isAutoScreenRecordingEnabled = enabled
         isCurrentlyRecordingScreen = enabled && sessionPhase.isRunning
+    }
+
+    public func setPiPAnnotationEnabled(_ enabled: Bool) {
+        isPiPAnnotationEnabled = enabled
     }
 
     public func exportCostLedgerJSONL() -> String {

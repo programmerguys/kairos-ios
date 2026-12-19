@@ -271,6 +271,96 @@ public struct SkydiveCommandDecoder: Sendable {
         }
     }
 
+    /// Extracts a normalized `[0, 1]` highlight region (and optional label) from `computer.rect`,
+    /// `computer.move`, `computer.click`, `computer.ink`, `computer.label`, or `computer.label.updated`.
+    public func extractHighlight(from payload: [String: Any]) -> (region: LiveScreenRegion, label: String?)? {
+        guard let kind = payload["type"] as? String else { return nil }
+        let vw = Double(max(1, width))
+        let vh = Double(max(1, height))
+
+        func num(_ value: Any?) -> Double? {
+            if let n = value as? NSNumber {
+                let d = n.doubleValue
+                return d.isFinite ? d : nil
+            }
+            if let dict = value as? [String: Any], let abs = dict["absolute"] as? NSNumber {
+                let d = abs.doubleValue
+                return d.isFinite ? d : nil
+            }
+            return nil
+        }
+
+        func makeRegion(x: Double, y: Double, w: Double = 0, h: Double = 0) -> LiveScreenRegion {
+            let nx = min(1, max(0, x / vw))
+            let ny = min(1, max(0, y / vh))
+            let nw = min(1 - nx, max(0, w / vw))
+            let nh = min(1 - ny, max(0, h / vh))
+            return LiveScreenRegion(x: nx, y: ny, width: nw, height: nh)
+        }
+
+        switch kind {
+        case "computer.rect":
+            let container = payload["rect"] as? [String: Any] ?? payload
+            let label = Self.cleanAnnotationText(
+                (payload["label"] ?? payload["text"] ?? payload["title"] ?? container["label"] ?? container["text"]) as? String
+            )
+            if let x = num(container["x"]), let y = num(container["y"]) {
+                let w = num(container["width"]) ?? num(container["w"]) ?? 0
+                let h = num(container["height"]) ?? num(container["h"]) ?? 0
+                return (makeRegion(x: x, y: y, w: w, h: h), label)
+            }
+            if let x1 = num(container["x1"]), let y1 = num(container["y1"]),
+               let x2 = num(container["x2"]), let y2 = num(container["y2"]) {
+                let minX = min(x1, x2), minY = min(y1, y2)
+                return (makeRegion(x: minX, y: minY, w: abs(x2 - x1), h: abs(y2 - y1)), label)
+            }
+            return nil
+
+        case "computer.move", "computer.click":
+            guard let x = num(payload["x"]) ?? cursorX,
+                  let y = num(payload["y"]) ?? cursorY
+            else { return nil }
+            let label = Self.cleanAnnotationText((payload["label"] ?? payload["text"]) as? String)
+            return (makeRegion(x: x, y: y), label)
+
+        case "computer.ink":
+            let ink = payload["ink"] as? [String: Any] ?? payload
+            let label = Self.cleanAnnotationText(
+                (ink["text"] ?? payload["text"] ?? ink["label"] ?? payload["label"]) as? String
+            )
+            if let x = num(ink["x"]) ?? num(payload["x"]),
+               let y = num(ink["y"]) ?? num(payload["y"]) {
+                let w = num(ink["width"]) ?? num(ink["w"]) ?? num(payload["width"]) ?? num(payload["w"]) ?? 0
+                let h = num(ink["height"]) ?? num(ink["h"]) ?? num(payload["height"]) ?? num(payload["h"]) ?? 0
+                return (makeRegion(x: x, y: y, w: w, h: h), label)
+            }
+            if let rectDict = (ink["rect"] ?? payload["rect"]) as? [String: Any],
+               let x = num(rectDict["x"]), let y = num(rectDict["y"]) {
+                let w = num(rectDict["width"]) ?? num(rectDict["w"]) ?? 0
+                let h = num(rectDict["height"]) ?? num(rectDict["h"]) ?? 0
+                return (makeRegion(x: x, y: y, w: w, h: h), label)
+            }
+            if let points = (ink["points"] ?? payload["points"]) as? [[String: Any]], !points.isEmpty {
+                let xs = points.compactMap { num($0["x"]) }
+                let ys = points.compactMap { num($0["y"]) }
+                if let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max() {
+                    return (makeRegion(x: minX, y: minY, w: maxX - minX, h: maxY - minY), label)
+                }
+            }
+            return nil
+
+        case "computer.label", "computer.label.updated":
+            guard let x = num(payload["x"]), let y = num(payload["y"]) else { return nil }
+            let w = num(payload["width"]) ?? num(payload["w"]) ?? 0
+            let h = num(payload["height"]) ?? num(payload["h"]) ?? 0
+            let label = Self.cleanAnnotationText((payload["title"] ?? payload["text"] ?? payload["label"]) as? String)
+            return (makeRegion(x: x, y: y, w: w, h: h), label)
+
+        default:
+            return nil
+        }
+    }
+
     private static func cleanAnnotationText(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let filtered = String(raw.unicodeScalars.filter {
@@ -514,6 +604,9 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
             }
 
         case "computer.label.updated":
+            if let highlight = decoder.extractHighlight(from: event) {
+                continuation.yield(.screenHighlight(region: highlight.region, label: highlight.label))
+            }
             if let note = SkydiveCommandDecoder.extractAnnotation(from: event) {
                 KairosLog.info(.brain, source: "SkydiveBrain", "Label updated: \(String(note.text.prefix(120)))")
                 continuation.yield(.activity)
@@ -546,15 +639,33 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
                 do {
                     if let action = try decoder.decode(body) {
                         KairosLog.info(.brain, source: "SkydiveBrain", "Decoded command: \(commandType) -> \(action)", metadata: ["id": id])
+                        if commandType == "computer.click", let highlight = decoder.extractHighlight(from: body) {
+                            continuation.yield(.screenHighlight(region: highlight.region, label: highlight.label))
+                        }
                         continuation.yield(.action(commandID: id, action: action))
                     } else {
+                        var emittedAny = false
+                        if let highlight = decoder.extractHighlight(from: body) {
+                            KairosLog.info(.brain, source: "SkydiveBrain", "Decoded highlight \(commandType)", metadata: [
+                                "id": id,
+                                "x": String(format: "%.3f", highlight.region.x),
+                                "y": String(format: "%.3f", highlight.region.y),
+                                "w": String(format: "%.3f", highlight.region.width),
+                                "h": String(format: "%.3f", highlight.region.height)
+                            ])
+                            continuation.yield(.activity)
+                            continuation.yield(.screenHighlight(region: highlight.region, label: highlight.label))
+                            emittedAny = true
+                        }
                         if let note = SkydiveCommandDecoder.extractAnnotation(from: body) {
                             KairosLog.info(.brain, source: "SkydiveBrain", "Decoded annotation \(commandType) (\(note.kind.rawValue)): \(String(note.text.prefix(120)))", metadata: ["id": id])
                             continuation.yield(.activity)
                             continuation.yield(.annotation(text: note.text, kind: note.kind))
-                        } else {
+                            emittedAny = true
+                        }
+                        if !emittedAny {
                             KairosLog.debug(.brain, source: "SkydiveBrain", "Acknowledged no-op command: \(commandType)", metadata: ["id": id])
-                            if commandType == "computer.label" || commandType == "computer.ink" {
+                            if commandType == "computer.label" || commandType == "computer.ink" || commandType == "computer.rect" {
                                 continuation.yield(.activity)
                             }
                         }

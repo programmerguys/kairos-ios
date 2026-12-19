@@ -901,4 +901,87 @@ struct SkydiveAnnotationTests {
         }
         #expect(succeededIDs == ["cmd_lbl", "cmd_ink_reply", "cmd_ink_done", "cmd_ink_help", "cmd_ink_draw", "cmd_rect"])
     }
+
+    @Test("Extracts normalized screenHighlight regions from computer.rect, computer.move, and computer.ink")
+    func extractsScreenHighlightsForRectMoveAndInk() async throws {
+        var decoder = SkydiveCommandDecoder(width: 720, height: 1440)
+
+        // 1. computer.rect with x, y, width, height + label
+        let rectPayload: [String: Any] = [
+            "type": "computer.rect",
+            "x": 180,
+            "y": 360,
+            "width": 360,
+            "height": 144,
+            "label": "点击发送按钮"
+        ]
+        let rectHit = try #require(decoder.extractHighlight(from: rectPayload))
+        #expect(abs(rectHit.region.x - 0.25) < 0.001)
+        #expect(abs(rectHit.region.y - 0.25) < 0.001)
+        #expect(abs(rectHit.region.width - 0.50) < 0.001)
+        #expect(abs(rectHit.region.height - 0.10) < 0.001)
+        #expect(!rectHit.region.isPoint)
+        #expect(rectHit.label == "点击发送按钮")
+
+        // 2. computer.move point highlight
+        _ = try decoder.decode(["type": "computer.move", "x": 360, "y": 720])
+        let moveHit = try #require(decoder.extractHighlight(from: ["type": "computer.move", "x": 360, "y": 720]))
+        #expect(abs(moveHit.region.x - 0.5) < 0.001)
+        #expect(abs(moveHit.region.y - 0.5) < 0.001)
+        #expect(moveHit.region.isPoint)
+
+        // 3. computer.ink with coordinates + Chinese text
+        let inkPayload: [String: Any] = [
+            "type": "computer.ink",
+            "ink": [
+                "tool": "text1",
+                "text": "这里是输入框",
+                "x": 72,
+                "y": 1080,
+                "w": 576,
+                "h": 72
+            ]
+        ]
+        let inkHit = try #require(decoder.extractHighlight(from: inkPayload))
+        #expect(abs(inkHit.region.x - 0.10) < 0.001)
+        #expect(abs(inkHit.region.y - 0.75) < 0.001)
+        #expect(abs(inkHit.region.width - 0.80) < 0.001)
+        #expect(abs(inkHit.region.height - 0.05) < 0.001)
+        #expect(inkHit.label == "这里是输入框")
+
+        // 4. End-to-end streaming through ChatGPTSkydiveBrain yields .screenHighlight
+        let transport = MockSkydiveTransport()
+        let secrets = InMemorySecretProvider([.chatgptSkydiveToken: "test-skydive-token"])
+        let brain = ChatGPTSkydiveBrain(transport: transport, secretProvider: secrets)
+        let collected = Task<[LiveBrainEvent], Never> {
+            var out: [LiveBrainEvent] = []
+            for await ev in brain.events {
+                out.append(ev)
+                if case .disconnected = ev { break }
+            }
+            return out
+        }
+        try await brain.connect(configuration: LiveBrainSessionConfig(viewportWidth: 720, viewportHeight: 1440))
+        let batch: [String: Any] = [
+            "type": "computer.commands",
+            "updates": [
+                ["op": "ready", "command_id": "cmd_r1", "command": rectPayload],
+                ["op": "ready", "command_id": "cmd_m1", "command": ["type": "computer.move", "x": 360, "y": 720]],
+                ["op": "ready", "command_id": "cmd_i1", "command": inkPayload]
+            ]
+        ]
+        await transport.pushServerData(try JSONSerialization.data(withJSONObject: batch))
+        try await Task.sleep(for: .milliseconds(100))
+        await brain.disconnect()
+        let events = await collected.value
+
+        let highlights = events.compactMap { event -> (LiveScreenRegion, String?)? in
+            if case .screenHighlight(let r, let l) = event { return (r, l) }
+            return nil
+        }
+        #expect(highlights.count == 3)
+        #expect(highlights[0].1 == "点击发送按钮")
+        #expect(highlights[1].0.isPoint == true)
+        #expect(highlights[2].1 == "这里是输入框")
+    }
 }

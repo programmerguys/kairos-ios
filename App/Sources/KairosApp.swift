@@ -27,6 +27,15 @@ struct KairosApp: App {
         WindowGroup {
             KairosHomeView(viewModel: coordinator, initialDrawer: LaunchOptions.initialDrawer,
                            expandDrawerSections: LaunchOptions.expandDrawerSections)
+                #if os(iOS)
+                .overlay(alignment: .topLeading) {
+                    KairosPiPHostView(displayLayer: coordinator.pipDisplayLayer)
+                        .frame(width: 36, height: 14)
+                        .opacity(0.01)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+                #endif
                 .task {
                     #if canImport(UIKit)
                     KairosAppDelegate.onWillTerminate = { [weak coordinator] in

@@ -90,6 +90,26 @@ public enum LiveAnnotationKind: String, Sendable, Equatable {
     }
 }
 
+/// Normalized screen coordinate region in `[0, 1]` relative to the brain's active viewport
+/// (origin at top-left). Used for HID virtual pointer highlight and PiP red-box overlays.
+public struct LiveScreenRegion: Sendable, Equatable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public init(x: Double, y: Double, width: Double = 0, height: Double = 0) {
+        self.x = min(1, max(0, x))
+        self.y = min(1, max(0, y))
+        self.width = min(1 - self.x, max(0, width))
+        self.height = min(1 - self.y, max(0, height))
+    }
+
+    public var isPoint: Bool { width <= 0.001 && height <= 0.001 }
+    public var centerX: Double { min(1, max(0, x + width * 0.5)) }
+    public var centerY: Double { min(1, max(0, y + height * 0.5)) }
+}
+
 /// Events emitted by any live brain session.
 public enum LiveBrainEvent: Sendable, Equatable {
     case connected
@@ -97,6 +117,7 @@ public enum LiveBrainEvent: Sendable, Equatable {
     case action(commandID: String?, action: Action)
     case textDelta(String)
     case annotation(text: String, kind: LiveAnnotationKind)
+    case screenHighlight(region: LiveScreenRegion, label: String?)
     case audioPCM16(Data, sampleRate: Int)
     case turnCommitted(itemID: String?)
     case contextItemDeleted(itemID: String)

@@ -20,6 +20,7 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
     @State private var expandTunnel = false
     @State private var expandVoice = false
     @State private var expandRecording = false
+    @State private var expandPiP = false
     @State private var expandCostLedger = false
     @State private var expandAPIKeys = false
     @State private var expandChatGPT = false
@@ -40,6 +41,7 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
         _expandTunnel = State(initialValue: expandAll)
         _expandVoice = State(initialValue: expandAll)
         _expandRecording = State(initialValue: expandAll)
+        _expandPiP = State(initialValue: expandAll)
         _expandCostLedger = State(initialValue: expandAll)
         _expandAPIKeys = State(initialValue: expandAll)
         _expandChatGPT = State(initialValue: expandAll)
@@ -80,6 +82,7 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
                         phoneLinkCard
                         tunnelDisclosureCard
                         voiceDisclosureCard.id("voice")
+                        pipAnnotationDisclosureCard
                         recordingDisclosureCard
                         costLedgerDisclosureCard
                         apiKeysDisclosureCard
@@ -695,6 +698,32 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
         .buttonStyle(KairosTactileButtonStyle())
         .accessibilityLabel("播报引擎：\(engine.title)")
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var pipAnnotationDisclosureCard: some View {
+        collapsiblePaperGroup(
+            title: "画中画标注浮窗",
+            summary: viewModel.isPiPAnnotationEnabled ? "已开启" : "关闭",
+            systemImage: "pip.enter",
+            isExpanded: $expandPiP
+        ) {
+            Toggle(
+                isOn: Binding(
+                    get: { viewModel.isPiPAnnotationEnabled },
+                    set: { viewModel.setPiPAnnotationEnabled($0) }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("跨 App 置顶显示中文反馈与红框")
+                        .font(KairosTypography.cardSubtitle)
+                        .foregroundStyle(KairosTheme.textPrimary)
+                    Text("会话退到后台时自动拉起画中画，实时展示标注文案与目标区域")
+                        .font(KairosTypography.microBadge)
+                        .foregroundStyle(KairosTheme.textTertiary)
+                }
+            }
+            .tint(KairosTheme.ink)
+        }
     }
 
     private var recordingDisclosureCard: some View {

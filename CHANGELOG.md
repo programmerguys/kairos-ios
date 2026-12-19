@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.13] - 2026-12-19
+
+### Added
+- **Virtual HID Absolute Pointer Cursor Highlight (`DeviceHubFFI` + `idevice` + Swift)**:
+  - Extended `UniversalHidServiceClient` (`Scripts/devicehub/build-pairing.sh`) with `create_pointer_service()` (Usage Page `0x01`, Usage `0x02` Mouse / Physical Pointer, 16-bit absolute X/Y) and `send_pointer_abs()`.
+  - Exported `dh_pointer_move` and `dh_pointer_highlight` from `DeviceHubFFI` and wired orientation-aware normalized coordinate mapping in `DeviceHubPhoneConnection`.
+  - Strictly non-fatal with structured diagnostics (`hid_pointer=registered` / `hid_pointer=unavailable ... fallback=pip_red_box`) so unsupported iOS descriptors never impact the touch channel or session stability.
+- **Cross-App Picture-in-Picture Real-Time Chinese + Red-Box Annotation Window (`KairosPiPAnnotationRenderer` + `KairosPiPController`)**:
+  - Added `KairosPiPAnnotationRenderer` (`720×280` `CVPixelBuffer -> CMSampleBuffer`, light-paper `#F7F7F9` canvas, ink `#1B1B1B` multi-line Chinese typography, `#FF5A1F` cropped red-box / target-ring thumbnail overlay).
+  - Added `KairosPiPController` using `AVPictureInPictureController` + `AVSampleBufferDisplayLayer` (`canStartPictureInPictureAutomaticallyFromInline = true`, 1fps keepalive while active, clean teardown on stop & `applicationWillTerminate`, zero `AVAudioSession` interference).
+  - Added a "画中画标注浮窗" toggle in `KairosDrawerSheet` (enabled by default).
+- **Coordinate Highlight Protocol Extraction (`KairosBrain`)**:
+  - Added `LiveScreenRegion` and `.screenHighlight(region:label:)` to `LiveBrainEvent`; `ChatGPTSkydiveBrain` now extracts normalized coordinates from `computer.rect`, `computer.move`, `computer.click`, `computer.ink`, and `computer.label*` and fans them out to HID pointer highlight, PiP red-box overlay, and Live Activity.
+
 ## [0.1.12] - 2026-12-19
 
 ### Fixed

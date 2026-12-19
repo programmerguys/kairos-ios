@@ -8,6 +8,7 @@ enum LiveBrainSideEvent: Sendable {
     case usage(ModalityTokens, costCNY: Double)
     case text(String)
     case annotation(text: String, kind: LiveAnnotationKind)
+    case screenHighlight(region: LiveScreenRegion, label: String?)
     case audio(Data, sampleRate: Int)
     case unsolicitedAction
     case disconnected(String)
@@ -338,6 +339,9 @@ actor LiveBrainActionModel: ActionModel {
         case .annotation(let text, let kind):
             lastEventAt = .now
             sideEvents(.annotation(text: text, kind: kind))
+        case .screenHighlight(let region, let label):
+            lastEventAt = .now
+            sideEvents(.screenHighlight(region: region, label: label))
         case .audioPCM16(let data, let rate):
             noteActivity()
             sideEvents(.audio(data, sampleRate: rate))

@@ -92,6 +92,143 @@ patch('Vendor/idevice/idevice/src/services/core_device/hid.rs', [
         self.send_touch_on(service_id, TouchEvent::Down(point), None).await?;
         crate::time::sleep(std::time::Duration::from_millis(50)).await;
         self.send_touch_on(service_id, TouchEvent::Up(point), None).await
+    }
+
+    /// Register a virtual Universal Control absolute pointer/mouse HID surface
+    /// (Usage Page 0x01 Generic Desktop, Usage 0x02 Mouse, 16-bit absolute X/Y 0..=32767).
+    pub async fn create_pointer_service(&mut self) -> Result<u64, HidError> {
+        const POINTER_SERVICE_ID: u64 = 0x1_0000_2002;
+        const POINTER_REPORT_DESCRIPTOR: [u8; 51] = [
+            0x05, 0x01,       // Usage Page (Generic Desktop)
+            0x09, 0x02,       // Usage (Mouse)
+            0xA1, 0x01,       // Collection (Application)
+            0x09, 0x01,       //   Usage (Pointer)
+            0xA1, 0x00,       //   Collection (Physical)
+            0x05, 0x09,       //     Usage Page (Button)
+            0x19, 0x01,       //     Usage Minimum (1)
+            0x29, 0x03,       //     Usage Maximum (3)
+            0x15, 0x00,       //     Logical Minimum (0)
+            0x25, 0x01,       //     Logical Maximum (1)
+            0x95, 0x03,       //     Report Count (3)
+            0x75, 0x01,       //     Report Size (1)
+            0x81, 0x02,       //     Input (Data, Var, Abs)
+            0x95, 0x01,       //     Report Count (1)
+            0x75, 0x05,       //     Report Size (5)
+            0x81, 0x03,       //     Input (Const, Var, Abs)
+            0x05, 0x01,       //     Usage Page (Generic Desktop)
+            0x09, 0x30,       //     Usage (X)
+            0x09, 0x31,       //     Usage (Y)
+            0x15, 0x00,       //     Logical Minimum (0)
+            0x26, 0xFF, 0x7F, //     Logical Maximum (32767)
+            0x75, 0x10,       //     Report Size (16)
+            0x95, 0x02,       //     Report Count (2)
+            0x81, 0x02,       //     Input (Data, Var, Abs)
+            0xC0,             //   End Collection
+            0xC0,             // End Collection
+        ];
+
+        let usage = XPCObject::Int64(2);
+        let usage_page = XPCObject::Int64(1);
+        let vendor_id = XPCObject::Int64(0x05AC);
+        let product_id = XPCObject::Int64(0x030D);
+        let service_id = XPCObject::UInt64(POINTER_SERVICE_ID);
+
+        let mut usage_pair = Dictionary::new();
+        usage_pair.insert("DeviceUsage".into(), usage.clone());
+        usage_pair.insert("DeviceUsagePage".into(), usage_page.clone());
+
+        let mut codable_usage_pair = Dictionary::new();
+        codable_usage_pair.insert("DeviceUsage".into(), codable_value("int", usage.clone()));
+        codable_usage_pair.insert(
+            "DeviceUsagePage".into(),
+            codable_value("int", usage_page.clone()),
+        );
+
+        let mut storage = Dictionary::new();
+        storage.insert(
+            "Manufacturer".into(),
+            codable_value("string", XPCObject::String("Kairos".into())),
+        );
+        storage.insert(
+            "Product".into(),
+            codable_value("string", XPCObject::String("Kairos Virtual Pointer".into())),
+        );
+        storage.insert("ProductID".into(), codable_value("int", product_id.clone()));
+        storage.insert("VendorID".into(), codable_value("int", vendor_id.clone()));
+        storage.insert("PrimaryUsage".into(), codable_value("int", usage.clone()));
+        storage.insert(
+            "PrimaryUsagePage".into(),
+            codable_value("int", usage_page.clone()),
+        );
+        storage.insert(
+            "DeviceUsagePairs".into(),
+            codable_value(
+                "array",
+                XPCObject::Array(vec![codable_value(
+                    "dictionary",
+                    XPCObject::Dictionary(codable_usage_pair),
+                )]),
+            ),
+        );
+        storage.insert(
+            "Transport".into(),
+            codable_value("string", XPCObject::String("USB".into())),
+        );
+        storage.insert(
+            "ReportDescriptor".into(),
+            codable_value("data", XPCObject::Data(POINTER_REPORT_DESCRIPTOR.to_vec())),
+        );
+        storage.insert(
+            "UniversalControlVirtualService".into(),
+            codable_value("bool", XPCObject::Bool(true)),
+        );
+        storage.insert(
+            "_ServiceID".into(),
+            codable_value("uint", service_id.clone()),
+        );
+
+        let mut properties = Dictionary::new();
+        properties.insert(
+            "DeviceUsagePairs".into(),
+            XPCObject::Array(vec![XPCObject::Dictionary(usage_pair)]),
+        );
+        properties.insert("PrimaryUsage".into(), XPCObject::UInt64(2));
+        properties.insert("PrimaryUsagePage".into(), XPCObject::UInt64(1));
+        properties.insert("Product".into(), XPCObject::String("Kairos Virtual Pointer".into()));
+        properties.insert("ProductID".into(), product_id);
+        properties.insert("VendorID".into(), vendor_id);
+        properties.insert(
+            "_CoreDevice_codablePropertyStorage".into(),
+            XPCObject::Dictionary(storage),
+        );
+        properties.insert("_ServiceID".into(), service_id);
+
+        let mut create_service = Dictionary::new();
+        create_service.insert("_0".into(), XPCObject::Dictionary(properties));
+
+        let mut payload = Dictionary::new();
+        payload.insert(
+            "createService".into(),
+            XPCObject::Dictionary(create_service),
+        );
+        let request = universal_hid_request(payload);
+        self.inner.send_object(request, true).await?;
+        let response = self.inner.recv().await?;
+        let assigned_id = parse_created_keyboard_service_id(&response)?;
+        Ok(assigned_id)
+    }
+
+    /// Send a 5-byte absolute pointer report (`buttons=0`, `x=0..=32767`, `y=0..=32767`).
+    pub async fn send_pointer_abs(
+        &mut self,
+        service_id: u64,
+        x_u16: u16,
+        y_u16: u16,
+    ) -> Result<(), HidError> {
+        let abs_x = (x_u16 >> 1).to_le_bytes();
+        let abs_y = (y_u16 >> 1).to_le_bytes();
+        let report = vec![0x00, abs_x[0], abs_x[1], abs_y[0], abs_y[1]];
+        self.send_report(service_id, report).await
     }'''),
 ])
 
@@ -117,10 +254,12 @@ patch('Vendor/idevice/idevice/src/remote_pairing/responder.rs', [
      'deliver_pin_before_m2(pin.to_string(), pin_callback,'),
 ])
 
-# 5. FFI diagnostic log callback exported to Swift (KairosLogStore)
+# 5. FFI diagnostic log callback & virtual pointer commands exported to Swift (KairosLogStore)
 patch('Rust/DeviceHubFFI/include/device_hub_ffi.h', [
     ('#ifdef __cplusplus\n} // extern "C"\n#endif\n\n#endif // DEVICE_HUB_FFI_H', '''typedef void (*DhDiagnosticCallback)(uint8_t level, const char *message);
 void dh_set_diagnostic_callback(DhDiagnosticCallback callback);
+int32_t dh_pointer_move(uint16_t x_u16, uint16_t y_u16);
+int32_t dh_pointer_highlight(uint16_t x_u16, uint16_t y_u16, uint16_t w_u16, uint16_t h_u16);
 
 #ifdef __cplusplus
 } // extern "C"
@@ -139,6 +278,59 @@ pub type DhDiagnosticCallback = extern "C" fn(level: u8, message: *const c_char)
 
 static DIAGNOSTIC_CALLBACK: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PointerCommand {
+    Move { x: u16, y: u16 },
+    Highlight { x: u16, y: u16, w: u16, h: u16 },
+}
+
+static POINTER_TX: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<PointerCommand>>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) struct PointerChannelGuard;
+
+impl PointerChannelGuard {
+    pub(crate) fn install() -> (Self, tokio::sync::mpsc::UnboundedReceiver<PointerCommand>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        if let Ok(mut guard) = POINTER_TX.lock() {
+            *guard = Some(tx);
+        }
+        (Self, rx)
+    }
+}
+
+impl Drop for PointerChannelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = POINTER_TX.lock() {
+            *guard = None;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dh_pointer_move(x_u16: u16, y_u16: u16) -> i32 {
+    if let Ok(guard) = POINTER_TX.lock() {
+        if let Some(ref tx) = *guard {
+            if tx.send(PointerCommand::Move { x: x_u16, y: y_u16 }).is_ok() {
+                return 0;
+            }
+        }
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dh_pointer_highlight(x_u16: u16, y_u16: u16, w_u16: u16, h_u16: u16) -> i32 {
+    if let Ok(guard) = POINTER_TX.lock() {
+        if let Some(ref tx) = *guard {
+            if tx.send(PointerCommand::Highlight { x: x_u16, y: y_u16, w: w_u16, h: h_u16 }).is_ok() {
+                return 0;
+            }
+        }
+    }
+    -1
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dh_set_diagnostic_callback(callback: Option<DhDiagnosticCallback>) {
@@ -888,6 +1080,9 @@ async fn read_dvt_probe_frame(
     let mut frame_counter: u32 = 0;
     let mut consecutive_capture_failures: u32 = 0;
     let mut pending_hid_command: Option<ControlCommand> = None;
+    let (_pointer_guard, mut pointer_rx) = crate::PointerChannelGuard::install();
+    let mut pointer_service_id: Option<u64> = None;
+    let mut pointer_unavailable: bool = false;
     let result = 'probe: loop {
         if active_display.as_ref().map(|d| d.unique_id.as_str()) != last_touch_display_uid.as_deref() {
             touch_service_id = refresh_touch_surface(&mut universal_hid, active_display.as_ref()).await;
@@ -915,6 +1110,7 @@ async fn read_dvt_probe_frame(
                                             Ok(id) => {
                                                 universal_hid = client;
                                                 keyboard_service_id = id;
+                                                pointer_service_id = None;
                                                 touch_service_id = refresh_touch_surface(&mut universal_hid, active_display.as_ref()).await;
                                                 last_touch_display_uid = active_display.as_ref().map(|d| d.unique_id.clone());
                                             }
@@ -1026,6 +1222,82 @@ async fn read_dvt_probe_frame(
                         }
                     } else if let Some(ref mut auth) = hid_auth {
                         auth.stop_if_active().await;
+                    }
+                }
+                Some(ptr_cmd) = pointer_rx.recv() => {
+                    if !pointer_unavailable {
+                        if pointer_service_id.is_none() {
+                            match tokio::time::timeout(
+                                Duration::from_secs(3),
+                                universal_hid.create_pointer_service(),
+                            ).await {
+                                Ok(Ok(id)) => {
+                                    pointer_service_id = Some(id);
+                                    crate::emit_diagnostic(
+                                        1,
+                                        &format!("hid_pointer=registered service_id={id}"),
+                                    );
+                                }
+                                Ok(Err(err)) => {
+                                    pointer_unavailable = true;
+                                    crate::emit_diagnostic(
+                                        2,
+                                        &format!("hid_pointer=unavailable reason={err:?} fallback=pip_red_box"),
+                                    );
+                                }
+                                Err(_) => {
+                                    pointer_unavailable = true;
+                                    crate::emit_diagnostic(
+                                        2,
+                                        "hid_pointer=unavailable reason=timeout fallback=pip_red_box",
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(pid) = pointer_service_id {
+                            match ptr_cmd {
+                                crate::PointerCommand::Move { x, y } => {
+                                    if let Err(err) = universal_hid.send_pointer_abs(pid, x, y).await {
+                                        pointer_unavailable = true;
+                                        crate::emit_diagnostic(
+                                            2,
+                                            &format!("hid_pointer=send_failed err={err:?} fallback=pip_red_box"),
+                                        );
+                                    }
+                                }
+                                crate::PointerCommand::Highlight { x, y, w, h } => {
+                                    let cx = x.saturating_add(w / 2);
+                                    let cy = y.saturating_add(h / 2);
+                                    let waypoints: [(u16, u16); 5] = if w > 256 && h > 256 {
+                                        let x2 = x.saturating_add(w);
+                                        let y2 = y.saturating_add(h);
+                                        [(x, y), (x2, y), (x2, y2), (x, y2), (cx, cy)]
+                                    } else {
+                                        let r: u16 = 1200;
+                                        [
+                                            (cx.saturating_sub(r), cy),
+                                            (cx, cy.saturating_sub(r)),
+                                            (cx.saturating_add(r), cy),
+                                            (cx, cy.saturating_add(r)),
+                                            (cx, cy),
+                                        ]
+                                    };
+                                    for (idx, (wx, wy)) in waypoints.iter().enumerate() {
+                                        if let Err(err) = universal_hid.send_pointer_abs(pid, *wx, *wy).await {
+                                            pointer_unavailable = true;
+                                            crate::emit_diagnostic(
+                                                2,
+                                                &format!("hid_pointer=highlight_failed err={err:?} fallback=pip_red_box"),
+                                            );
+                                            break;
+                                        }
+                                        if idx + 1 < waypoints.len() {
+                                            tokio::time::sleep(Duration::from_millis(26)).await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 outcome = &mut capture => {"""),
