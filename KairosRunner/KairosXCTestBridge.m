@@ -7,6 +7,8 @@
 @interface NSObject (KairosXCTPrivate)
 // XCUIScreen
 - (NSInteger)displayID;
+- (CGRect)bounds;
+- (double)scale;
 
 // XCSynthesizedEventRecord
 - (instancetype)initWithName:(NSString *)name displayID:(uint64_t)displayID interfaceOrientation:(NSInteger)orientation;
@@ -19,6 +21,8 @@
 - (void)moveToPoint:(CGPoint)point atOffset:(NSTimeInterval)offset;
 - (void)liftUpAtOffset:(NSTimeInterval)offset;
 - (void)typeText:(NSString *)text atOffset:(NSTimeInterval)offset typingSpeed:(NSUInteger)typingSpeed shouldRedact:(BOOL)shouldRedact;
+- (void)typeKey:(NSString *)key modifiers:(NSUInteger)modifiers atOffset:(NSTimeInterval)offset;
+- (void)setModifiers:(NSUInteger)modifiers mergeWithCurrentModifierFlags:(BOOL)merge atOffset:(NSTimeInterval)offset;
 
 // XCTRunnerDaemonSession
 + (nullable id)sharedSession;
@@ -55,6 +59,25 @@
         return did > 0 ? (uint64_t)did : 0;
     }
     return 0;
+}
+
++ (CGSize)boundsSizeForScreen:(XCUIScreen *)screen {
+    if ([screen respondsToSelector:@selector(bounds)]) {
+        CGRect rect = [screen bounds];
+        if (rect.size.width > 0 && rect.size.height > 0) {
+            double scale = 1.0;
+            if ([screen respondsToSelector:@selector(scale)]) {
+                double s = [screen scale];
+                if (s > 0.5 && s <= 6.0) {
+                    scale = s;
+                }
+            }
+            // On iOS 27 `-[XCUIScreen bounds]` returns native pixel dimensions (e.g. 2853x2007 at scale=3),
+            // whereas `XCSynthesizedEventRecord` pointer coordinates are in logical points (e.g. 951x669).
+            return CGSizeMake(rect.size.width / scale, rect.size.height / scale);
+        }
+    }
+    return CGSizeZero;
 }
 
 + (NSInteger)currentInterfaceOrientationWithTimeout:(NSTimeInterval)timeout {
@@ -201,6 +224,48 @@
     [path typeText:text atOffset:0.0 typingSpeed:MAX((NSUInteger)10, typingSpeed) shouldRedact:NO];
     [record addPointerEventPath:path];
     return [self synthesizeEventRecord:record timeout:timeout];
+}
+
++ (nullable NSString *)synthesizeKey:(NSString *)key
+                       modifierFlags:(NSUInteger)modifierFlags
+                           displayID:(uint64_t)displayID
+                interfaceOrientation:(NSInteger)interfaceOrientation
+                             timeout:(NSTimeInterval)timeout {
+    Class pathCls = NSClassFromString(@"XCPointerEventPath");
+    if (!pathCls) {
+        return @"missing_XCPointerEventPath";
+    }
+    id record = [self makeEventRecordWithName:@"KairosKeyCombo" displayID:displayID interfaceOrientation:interfaceOrientation];
+    if (!record) {
+        return @"missing_XCSynthesizedEventRecord";
+    }
+    id path = [[pathCls alloc] initForTextInput];
+    if (!path) {
+        return @"missing_initForTextInput";
+    }
+    if ([path respondsToSelector:@selector(typeKey:modifiers:atOffset:)]) {
+        [path typeKey:key modifiers:modifierFlags atOffset:0.0];
+    } else if ([path respondsToSelector:@selector(setModifiers:mergeWithCurrentModifierFlags:atOffset:)] &&
+               [path respondsToSelector:@selector(typeText:atOffset:typingSpeed:shouldRedact:)]) {
+        [path setModifiers:modifierFlags mergeWithCurrentModifierFlags:NO atOffset:0.0];
+        [path typeText:key atOffset:0.02 typingSpeed:60 shouldRedact:NO];
+        [path setModifiers:0 mergeWithCurrentModifierFlags:NO atOffset:0.08];
+    } else {
+        return @"missing_typeKey_selector";
+    }
+    [record addPointerEventPath:path];
+    return [self synthesizeEventRecord:record timeout:timeout];
+}
+
++ (nullable NSString *)synthesizePasteWithDisplayID:(uint64_t)displayID
+                               interfaceOrientation:(NSInteger)interfaceOrientation
+                                            timeout:(NSTimeInterval)timeout {
+    // XCUIKeyModifierCommand == (1UL << 4)
+    return [self synthesizeKey:@"v"
+                 modifierFlags:(NSUInteger)XCUIKeyModifierCommand
+                     displayID:displayID
+          interfaceOrientation:interfaceOrientation
+                       timeout:timeout];
 }
 
 + (nullable NSString *)sendStringViaDaemonProxy:(NSString *)text

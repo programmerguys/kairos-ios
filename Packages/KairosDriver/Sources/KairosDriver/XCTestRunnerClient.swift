@@ -57,6 +57,7 @@ public struct XCTestRunnerActionResult: Codable, Equatable, Sendable {
     public let elapsedMs: Int?
     public let displayID: UInt64?
     public let springboardState: Int?
+    public let pasteAlertDismissed: Bool?
 
     public init(
         ok: Bool,
@@ -64,7 +65,8 @@ public struct XCTestRunnerActionResult: Codable, Equatable, Sendable {
         method: String? = nil,
         elapsedMs: Int? = nil,
         displayID: UInt64? = nil,
-        springboardState: Int? = nil
+        springboardState: Int? = nil,
+        pasteAlertDismissed: Bool? = nil
     ) {
         self.ok = ok
         self.error = error
@@ -72,6 +74,56 @@ public struct XCTestRunnerActionResult: Codable, Equatable, Sendable {
         self.elapsedMs = elapsedMs
         self.displayID = displayID
         self.springboardState = springboardState
+        self.pasteAlertDismissed = pasteAlertDismissed
+    }
+}
+
+/// Text input delivery channel classification for `POST /type` telemetry & timeout sizing.
+public enum XCTestTextInputRoute: String, Equatable, Sendable {
+    /// Pure printable ASCII (0x20...0x7E): direct synthesized keystrokes.
+    case synthesizedASCII
+    /// Contains non-ASCII (Chinese, CJK punctuation, Emoji) or control chars:
+    /// native UTF-8 `XCPointerEventPath.typeText:` -> `_XCT_sendString:` -> foreground Cmd+V fallback.
+    case synthesizedUnicode
+}
+
+/// Pure planning helper for `KairosRunner` text input routing, line splitting, and timeout sizing.
+public enum XCTestTextInputPlanner {
+    public static func containsNonASCII(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            scalar.value < 0x20 || scalar.value > 0x7E
+        }
+    }
+
+    public static func route(for text: String) -> XCTestTextInputRoute {
+        containsNonASCII(text) ? .synthesizedUnicode : .synthesizedASCII
+    }
+
+    public static func recommendedTimeout(for text: String) -> TimeInterval {
+        min(30.0, max(8.0, Double(text.count) * 0.08 + 4.0))
+    }
+
+    public static func splitLines(_ text: String) -> [String] {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        return normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    }
+}
+
+/// Decides whether a previously ready `KairosRunner` needs a live `/health` probe before an action.
+public enum XCTestRunnerHealthPolicy {
+    public static let defaultFreshnessWindow: TimeInterval = 5.0
+
+    public static func shouldProbeHealth(
+        runnerState: XCTestRunnerState,
+        lastVerifiedAt: Date?,
+        now: Date = Date(),
+        freshnessWindow: TimeInterval = defaultFreshnessWindow
+    ) -> Bool {
+        guard runnerState.isReady else { return true }
+        guard let lastVerifiedAt else { return true }
+        return now.timeIntervalSince(lastVerifiedAt) >= freshnessWindow
     }
 }
 
@@ -226,7 +278,8 @@ public final class XCTestRunnerClient: Sendable {
     @discardableResult
     public func type(text: String) async throws -> XCTestRunnerActionResult {
         guard !text.isEmpty else { return XCTestRunnerActionResult(ok: true) }
-        return try await postAction(path: "/type", payload: ["text": text])
+        let timeout = XCTestTextInputPlanner.recommendedTimeout(for: text)
+        return try await postAction(path: "/type", payload: ["text": text], timeout: timeout)
     }
 
     /// Special key injection (`return|backspace|delete|escape|tab|space|up|down|left|right`).

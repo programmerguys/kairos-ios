@@ -318,6 +318,65 @@ struct XCTestRunnerClientTests {
         }
         #expect(states.all() == [.launching, .failed("启动超时（卡在 stage=waiting_driver_channel）")])
     }
+
+    @Test("text input planner classifies ASCII vs Chinese/Emoji, splits lines, and scales timeouts")
+    func textInputPlannerRouting() {
+        #expect(XCTestTextInputPlanner.route(for: "hello world 123!@#") == .synthesizedASCII)
+        #expect(XCTestTextInputPlanner.route(for: "test@example.com") == .synthesizedASCII)
+        #expect(!XCTestTextInputPlanner.containsNonASCII("ABC_xyz-09"))
+
+        #expect(XCTestTextInputPlanner.route(for: "你画我猜") == .synthesizedUnicode)
+        #expect(XCTestTextInputPlanner.route(for: "你好，世界！") == .synthesizedUnicode)
+        #expect(XCTestTextInputPlanner.route(for: "Hello 世界 123") == .synthesizedUnicode)
+        #expect(XCTestTextInputPlanner.route(for: "打完收工 🎉") == .synthesizedUnicode)
+        #expect(XCTestTextInputPlanner.containsNonASCII("人马"))
+
+        #expect(XCTestTextInputPlanner.splitLines("你好\r\n世界\r测试") == ["你好", "世界", "测试"])
+        #expect(XCTestTextInputPlanner.recommendedTimeout(for: "你好") == 8.0)
+        #expect(XCTestTextInputPlanner.recommendedTimeout(for: String(repeating: "中", count: 120)) > 12.0)
+        #expect(XCTestTextInputPlanner.recommendedTimeout(for: String(repeating: "中", count: 1000)) == 30.0)
+    }
+
+    @Test("type decodes pasteboard_cmd_v receipt with pasteAlertDismissed metadata")
+    func typeDecodesClipboardPasteReceipt() async throws {
+        let client = XCTestRunnerClient { req in
+            let body = Data(#"{"ok":true,"method":"pasteboard_cmd_v","elapsedMs":184,"displayID":2,"pasteAlertDismissed":false}"#.utf8)
+            return (body, makeResponse(url: req.url!))
+        }
+        let reply = try await client.type(text: "给刘海发消息：晚上八点见！")
+        #expect(reply.ok)
+        #expect(reply.method == "pasteboard_cmd_v")
+        #expect(reply.elapsedMs == 184)
+        #expect(reply.displayID == 2)
+        #expect(reply.pasteAlertDismissed == false)
+    }
+
+    @Test("health policy skips redundant probe inside freshness window and probes once stale or idle")
+    func healthPolicyFreshness() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let ready = XCTestRunnerState.ready(width: 466, height: 678, orientation: 1)
+
+        #expect(!XCTestRunnerHealthPolicy.shouldProbeHealth(
+            runnerState: ready,
+            lastVerifiedAt: now.addingTimeInterval(-1.5),
+            now: now
+        ))
+        #expect(XCTestRunnerHealthPolicy.shouldProbeHealth(
+            runnerState: ready,
+            lastVerifiedAt: now.addingTimeInterval(-5.5),
+            now: now
+        ))
+        #expect(XCTestRunnerHealthPolicy.shouldProbeHealth(
+            runnerState: ready,
+            lastVerifiedAt: nil,
+            now: now
+        ))
+        #expect(XCTestRunnerHealthPolicy.shouldProbeHealth(
+            runnerState: .idle,
+            lastVerifiedAt: now.addingTimeInterval(-0.5),
+            now: now
+        ))
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {

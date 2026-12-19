@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.4] - 2026-12-20
+
+### Fixed
+- **Fixed iOS 27.4 Chinese / Unicode / Emoji text input end-to-end (`ChatGPTAccount` + `KairosRunner` + `KairosDriver`)**:
+  - `v0.2.3` real-device `kairos-diagnostics.jsonl` logs revealed the primary blocker: `ChatGPTAccount.swift` still carried the legacy `v0.1.10` USB-HID system prompt (`"iOS HID keyboard accepts ASCII only — type ASCII pinyin"`), causing ChatGPT Skydive to send `"nihua wocai"` / `"nihuawocai"` instead of `"你画我猜"` and annotate `不能直接输入汉字；拼音搜索已找到相关游戏`.
+  - Real-device 5-channel benchmarks on physical iPhone Duo (iOS 27.4) further proved that background `UIPasteboard.general` writes are blocked by iOS `pasteboardd` (`PBErrorDomain` 10/11), whereas `XCPointerEventPath.typeText:` (`synthesizeText`) and `_XCT_sendString:` (`daemonProxy`) natively inject full UTF-8 Chinese, full-width punctuation, Emoji, and mixed ASCII (`你画我猜，你好！🎉 Hello123`) in ~370ms with zero paste permission alerts and zero clipboard side effects.
+  - Updated `ChatGPTAccount.swift` system prompt so Skydive sends exact Chinese/Unicode text directly via `computer.text` (and in Spotlight Search).
+  - Hardened `KairosRunnerHTTPServer` + `KairosXCTestBridge` (`synthesizeKey:modifierFlags:` / `synthesizePaste` + `changeCount` fail-closed pasteboard guard) with dynamic length-scaled timeouts (`XCTestTextInputPlanner`, up to 30s) so long Chinese paragraphs never time out and never silently fake success on background pasteboard errors.
+- **Eliminated unnecessary "Automation Running" overlay triggers, false-positive Runner relaunches, and slow `/health` screenshots (`DeviceHubPhoneConnection` + `KairosAppCoordinator` + `KairosRunner`)**:
+  - Removed eager `KairosRunner` launch at app open (`DeviceHub.ready`): Runner now stays cleanly idle while browsing Kairos, pre-warms only when `startSession()` begins (or on-demand for one-tap Home tests), and cleanly shuts down (`POST /shutdown` + `dh_stop_xctest_runner`) on `pauseSession()`, `stopSession()`, disconnect, and `applicationWillTerminate` so iOS immediately exits Automation Mode when Kairos is not actively operating the phone.
+  - Replaced per-action / `/health` `XCUIScreen.main.screenshot()` calls with `KairosXCTestBridge.boundsSizeForScreen:` (`[XCUIScreen bounds] / [XCUIScreen scale]`, verified `951×669` vs `950.67×668.67` on unfolded Duo) plus a 30s `(displayID, interfaceOrientation)` geometry cache, dropping `/health` latency from ~250–800ms to ~3–19ms.
+  - Added `XCTestRunnerHealthPolicy` (5s freshness window + 1.5s probe timeout with 2 attempts before relaunch) to prevent transient stalls from triggering `KillExisting` Runner restarts and repeated system Automation overlays.
+
 ## [0.2.3] - 2026-12-19
 
 ### Fixed

@@ -197,6 +197,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     func handleAppWillTerminate() {
         KairosLog.info(.loop, source: "Coordinator", "App will terminate: releasing audio, PiP, Live Activity & tunnel")
         sessionActive = false
+        deviceHub?.stopRunnerSession()
         pip.stopSynchronouslyForTermination()
         listener.stop()
         skydiveTransport?.teardownSynchronously()
@@ -259,6 +260,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     func stopSession() {
         let wasActive = sessionActive || sessionPhase != .idle
         sessionActive = false
+        deviceHub?.stopRunnerSession()
         listener.stop()
         let loop = loop, live = liveModel
         self.loop = nil
@@ -740,7 +742,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             detail = "开发者服务已连接，XCTest Runner 异常：\(reason)"
             diag = deviceHub?.lastRunnerErrorDetail ?? reason
         case .idle:
-            detail = "开发者服务已就绪：Kairos 可以截屏并操控这台 iPhone"
+            detail = "开发者服务已就绪 · XCTest Runner 待命（开始对话时自动启用）"
             diag = nil
         }
         phoneLink = KairosPhoneLinkStatus(
@@ -791,7 +793,9 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             let runnerSummary = deviceHub?.runnerState.summary
             phoneLink = KairosPhoneLinkStatus(
                 stage: .ready,
-                detail: "开发者服务已就绪：正在确认 XCTest Runner 状态…",
+                detail: deviceHub?.runnerState.isReady == true
+                    ? "开发者服务与 XCTest Runner 已就绪：支持双屏触控、拖拽与原生中文输入"
+                    : "开发者服务已就绪 · XCTest Runner 待命（开始对话时自动启用）",
                 runnerStatusSummary: runnerSummary
             )
             isConnected = true
@@ -884,6 +888,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         ])
         await applyTTSMode()
         await prepareLoopback()
+        deviceHub?.prewarmRunnerForSession()
         if loop == nil { buildLoop() }
         if usesExternalWebRTCMic {
             // Mutually exclusive with SFSpeechRecognizer: WebRTC owns the mic in ChatGPT Skydive mode.
@@ -963,6 +968,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
 
     private func pauseSession() {
         sessionActive = false
+        deviceHub?.stopRunnerSession()
         listener.stop()
         skydiveTransport?.suspendAudioSession()
         if !usesExternalWebRTCMic {
@@ -1336,6 +1342,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     /// session remains in the background and the next Start builds a fresh session cleanly.
     private func tearDownAfterDisconnect(message: String) {
         sessionActive = false
+        deviceHub?.stopRunnerSession()
         audioLevel = 0
         let activeLoop = loop
         let live = liveModel

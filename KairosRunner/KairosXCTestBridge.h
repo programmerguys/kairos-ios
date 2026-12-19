@@ -9,6 +9,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Returns the active displayID of the given XCUIScreen (e.g. 1 = outer LCD, 2 = unfolded LCD-1).
 + (uint64_t)displayIDForScreen:(XCUIScreen *)screen;
 
+/// Returns `[screen bounds].size` without taking a screenshot, or `CGSizeZero` if unavailable.
++ (CGSize)boundsSizeForScreen:(XCUIScreen *)screen;
+
 /// Queries the current UIInterfaceOrientation rawValue from XCTRunnerDaemonSession (falls back to 1).
 + (NSInteger)currentInterfaceOrientationWithTimeout:(NSTimeInterval)timeout;
 
@@ -34,12 +37,24 @@ NS_ASSUME_NONNULL_BEGIN
                                   dragDuration:(NSTimeInterval)dragDuration
                                        timeout:(NSTimeInterval)timeout;
 
-/// Synthesizes native Unicode / Chinese text input via XCPointerEventPath + XCTRunnerDaemonSession.
+/// Synthesizes ASCII text input via XCPointerEventPath + XCTRunnerDaemonSession.
 + (nullable NSString *)synthesizeText:(NSString *)text
                             displayID:(uint64_t)displayID
                  interfaceOrientation:(NSInteger)interfaceOrientation
                           typingSpeed:(NSUInteger)typingSpeed
                               timeout:(NSTimeInterval)timeout;
+
+/// Synthesizes a single key event with hardware modifier flags (e.g. `Cmd+V` for Unicode/Chinese paste).
++ (nullable NSString *)synthesizeKey:(NSString *)key
+                       modifierFlags:(NSUInteger)modifierFlags
+                           displayID:(uint64_t)displayID
+                interfaceOrientation:(NSInteger)interfaceOrientation
+                             timeout:(NSTimeInterval)timeout;
+
+/// Convenience wrapper sending hardware `Cmd+V` (`XCUIKeyModifierCommand`) into the focused responder.
++ (nullable NSString *)synthesizePasteWithDisplayID:(uint64_t)displayID
+                               interfaceOrientation:(NSInteger)interfaceOrientation
+                                            timeout:(NSTimeInterval)timeout;
 
 /// Fallback text injection via `XCTRunnerDaemonSession.daemonProxy._XCT_sendString:maximumFrequency:completion:`.
 + (nullable NSString *)sendStringViaDaemonProxy:(NSString *)text
