@@ -65,6 +65,10 @@ final class DriverPhoneControl: PhoneControl {
     func perform(_ action: Action, decidedFrom observation: Observation) async throws {
         guard let driver = driverProvider() else { throw Failure.noDriver }
         let decidedOn = PhoneScreenSize(width: Int(observation.width), height: Int(observation.height))
+        if let xctest = driver as? PhoneXCTestActions {
+            try await performViaXCTest(action, on: observation, xctest: xctest, driver: driver, decidedOn: decidedOn)
+            return
+        }
         if case .home = action, let buttons = driver as? PhoneHardwareButtons {
             guard driver.state.isReady, driver.inputReady else { throw PhoneControlError.notReady }
             try await buttons.pressHome()
@@ -108,6 +112,90 @@ final class DriverPhoneControl: PhoneControl {
             feedback.began(at: Date())
             onTouch?()
         }
+    }
+
+    private func performViaXCTest(
+        _ action: Action,
+        on observation: Observation,
+        xctest: PhoneXCTestActions,
+        driver: any PhoneControlDriver,
+        decidedOn: PhoneScreenSize
+    ) async throws {
+        guard driver.state.isReady else { throw PhoneControlError.notReady }
+        let w = max(observation.width, 1), h = max(observation.height, 1)
+        func clamp(_ v: Double) -> Double { min(max(v, 0), 0.999) }
+        func ensureGeometry() throws {
+            if let current = driver.currentScreenSize, current != decidedOn {
+                throw PhoneControlError.geometryChanged
+            }
+        }
+
+        switch action {
+        case .tapPoint(let x, let y):
+            try ensureGeometry()
+            try await xctest.tap(nx: clamp(x / w), ny: clamp(y / h))
+        case .doubleTapPoint(let x, let y):
+            try ensureGeometry()
+            try await xctest.doubleTap(nx: clamp(x / w), ny: clamp(y / h))
+        case .longPressPoint(let x, let y, let duration):
+            try ensureGeometry()
+            try await xctest.longPress(nx: clamp(x / w), ny: clamp(y / h), duration: min(3.0, max(0.3, duration)))
+        case .drag(let fromX, let fromY, let toX, let toY, let duration):
+            try ensureGeometry()
+            let fx = clamp(fromX / w), fy = clamp(fromY / h)
+            var tx = clamp(toX / w), ty = clamp(toY / h)
+            if fx == tx && fy == ty { tx = clamp(fx + 0.005) }
+            try await xctest.drag(fromX: fx, fromY: fy, toX: tx, toY: ty, duration: min(1.5, max(0.15, duration)))
+        case .swipe(let direction):
+            try ensureGeometry()
+            let (dx, dy): (Double, Double) = switch direction {
+            case .up: (0, -0.3)
+            case .down: (0, 0.3)
+            case .left: (-0.3, 0)
+            case .right: (0.3, 0)
+            }
+            try await xctest.drag(fromX: 0.5, fromY: 0.5, toX: 0.5 + dx, toY: 0.5 + dy, duration: 0.35)
+        case .tap(let index):
+            try ensureGeometry()
+            guard let element = observation.element(index) else { throw Failure.unsupported("元素 #\(index)") }
+            try await xctest.tap(nx: clamp(element.centerX / w), ny: clamp(element.centerY / h))
+        case .type(let text):
+            try ensureGeometry()
+            let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            let segments = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+            for (idx, segment) in segments.enumerated() {
+                if !segment.isEmpty {
+                    try await xctest.typeText(String(segment))
+                }
+                if idx < segments.count - 1 {
+                    try await xctest.pressReturn()
+                }
+            }
+        case .enter:
+            try await xctest.pressReturn()
+        case .key(let special):
+            try await xctest.pressKey(special)
+        case .home:
+            try await xctest.pressHome()
+        case .open(let app):
+            try await xctest.pressHome()
+            try await Task.sleep(for: .milliseconds(450))
+            try await xctest.drag(fromX: 0.5, fromY: 0.30, toX: 0.5, toY: 0.77, duration: 0.35)
+            try await Task.sleep(for: .milliseconds(450))
+            let trimmed = app.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                try await xctest.typeText(trimmed)
+                try await Task.sleep(for: .milliseconds(350))
+                try await xctest.pressReturn()
+            }
+        case .wait(let seconds):
+            try await Task.sleep(for: .seconds(max(0, seconds)))
+            return
+        case .confirm, .say, .done:
+            return
+        }
+        feedback.began(at: Date())
+        onTouch?()
     }
 
     private func performTextInput(
@@ -218,13 +306,6 @@ final class DriverPhoneControl: PhoneControl {
             return [.tap(x: clamp(element.centerX / w), y: clamp(element.centerY / h))]
         case .type(let text):
             let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-            let asciiOnly = normalized.utf8.filter { $0 != 0x0A }
-            guard asciiOnly.allSatisfy({ (32...126).contains($0) }) else {
-                throw RecoverableActionError(
-                    code: "non_ascii_unsupported",
-                    message: "US HID keyboard only accepts ASCII; type ASCII pinyin and tap the Chinese candidate bar, or use Spotlight."
-                )
-            }
             var chunks: [PhoneAction] = []
             for segment in normalized.split(separator: "\n", omittingEmptySubsequences: true) {
                 var rest = segment

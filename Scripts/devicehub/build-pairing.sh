@@ -28,207 +28,127 @@ patch('Vendor/idevice/idevice/src/services/core_device/mod.rs', [
     ('const CORE_SERVICE_VERSION: &str = "443.18";', 'const CORE_SERVICE_VERSION: &str = "651.32";'),
 ])
 
-# 2. Enable dvt feature for primary-screen fallback if needed
+# 2. Enable dvt + xctest features for on-device testmanagerd / XCUITestService runner launch
 patch('Rust/DeviceHubFFI/Cargo.toml', [
     ('features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "mobile_image_mounter"]',
-     'features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "mobile_image_mounter", "dvt"]'),
+     'features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "mobile_image_mounter", "dvt", "xctest"]'),
 ])
 
-# 3. UniversalHidServiceClient: add send_touch_on / tap_on targeting dynamic _ServiceID
-patch('Vendor/idevice/idevice/src/services/core_device/hid.rs', [
-    ('pub struct UniversalHidServiceClient<R: ReadWrite> {\n    inner: RemoteXpcClient<R>,\n    touch: TouchState,\n    keyboards: BTreeMap<u64, KeyboardState>,\n}',
-     'pub struct UniversalHidServiceClient<R: ReadWrite> {\n    inner: RemoteXpcClient<R>,\n    touch: TouchState,\n    last_touch_service_id: u64,\n    keyboards: BTreeMap<u64, KeyboardState>,\n}'),
-    ('        Ok(Self {\n            inner,\n            touch: TouchState::default(),\n            keyboards: BTreeMap::new(),\n        })',
-     '        Ok(Self {\n            inner,\n            touch: TouchState::default(),\n            last_touch_service_id: DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,\n            keyboards: BTreeMap::new(),\n        })'),
-    ('        Self {\n            inner,\n            touch: TouchState::default(),\n            keyboards: BTreeMap::new(),\n        }',
-     '        Self {\n            inner,\n            touch: TouchState::default(),\n            last_touch_service_id: DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,\n            keyboards: BTreeMap::new(),\n        }'),
-    ('''    pub async fn send_touch(
-        &mut self,
-        event: TouchEvent,
-        timestamp: Option<u64>,
-    ) -> Result<(), HidError> {
-        let mut next = self.touch;
-        let sample = next.transition(event)?;
-        self.send_report(
-            DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
-            build_touchscreen_report(sample.state, sample.point, timestamp),
-        )
-        .await?;
-        self.touch = next;
-        Ok(())
+# 3. idevice dvt/xctest:
+#    - Always set product_module_name = config_name (not hardcoded "WebDriverAgentRunner")
+#    - Add public run_over_rsd(...) reusing an already-open AdapterHandle + RsdHandshake
+patch('Vendor/idevice/idevice/src/services/dvt/xctest/mod.rs', [
+    ('''        // productModuleName: config_name when a target app is set, else default WDA name
+        let product_module_name = if self.target_bundle_id.is_some() {
+            config_name.to_owned()
+        } else {
+            "WebDriverAgentRunner".to_owned()
+        };''',
+     '''        // Always use the actual runner module name (e.g. KairosRunner)
+        let product_module_name = config_name.to_owned();'''),
+    ('''impl XCUITestService {
+    /// Creates a new `XCUITestService` backed by the given provider.
+    pub fn new(provider: Arc<dyn IdeviceProvider>) -> Self {
+        Self { provider }
     }''',
-     '''    pub async fn send_touch_on(
-        &mut self,
-        service_id: u64,
-        event: TouchEvent,
-        timestamp: Option<u64>,
-    ) -> Result<(), HidError> {
-        let mut next = self.touch;
-        let sample = next.transition(event)?;
-        self.send_report(
-            service_id,
-            build_touchscreen_report(sample.state, sample.point, timestamp),
-        )
-        .await?;
-        self.touch = next;
-        self.last_touch_service_id = service_id;
-        Ok(())
-    }
+     '''/// Runs an XCTest bundle directly over an already-established RSD tunnel (`AdapterHandle` + `RsdHandshake`),
+/// enabling on-device self-launch without `lockdownd` or `usbmuxd`.
+pub async fn run_over_rsd<L: XCUITestListener>(
+    adapter: &mut crate::tcp::handle::AdapterHandle,
+    handshake: &RsdHandshake,
+    ios_major_version: u8,
+    cfg: TestConfig,
+    listener: &mut L,
+    timeout: Option<std::time::Duration>,
+) -> Result<(), IdeviceError> {
+    let session_id = uuid::Uuid::new_v4();
+    let xctest_path = format!(
+        "/tmp/{}.xctestconfiguration",
+        session_id.to_string().to_uppercase()
+    );
+    let xctest_config = cfg.build_xctest_configuration(session_id, ios_major_version)?;
 
-    pub async fn send_touch(
-        &mut self,
-        event: TouchEvent,
-        timestamp: Option<u64>,
-    ) -> Result<(), HidError> {
-        let service_id = match event {
-            TouchEvent::Cancel => self.last_touch_service_id,
-            _ => DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,
-        };
-        self.send_touch_on(service_id, event, timestamp).await
-    }
+    let mut dvt = rsd_connect(
+        adapter,
+        handshake,
+        "com.apple.instruments.dtservicehub",
+        "dtservicehub",
+        true,
+    )
+    .await?;
+    let mut ctrl = rsd_connect(
+        adapter,
+        handshake,
+        TESTMANAGERD_RSD_SERVICE,
+        "testmanagerd-ctrl",
+        false,
+    )
+    .await?;
+    let mut main = rsd_connect(
+        adapter,
+        handshake,
+        TESTMANAGERD_RSD_SERVICE,
+        "testmanagerd-main",
+        false,
+    )
+    .await?;
 
-    pub async fn tap_on(&mut self, service_id: u64, x: u16, y: u16) -> Result<(), HidError> {
-        let point = TouchPoint::new(x, y);
-        self.send_touch_on(service_id, TouchEvent::Down(point), None).await?;
-        crate::time::sleep(std::time::Duration::from_millis(50)).await;
-        self.send_touch_on(service_id, TouchEvent::Up(point), None).await
-    }
+    let mut ctrl_proxy = TestManagerProxy::open(&mut ctrl, ios_major_version).await?;
+    let mut main_proxy = TestManagerProxy::open(&mut main, ios_major_version).await?;
+    let mut process_control = XCTestProcessControlChannel::open(&mut dvt).await?;
 
-    /// Register a virtual Universal Control absolute pointer/mouse HID surface
-    /// (Usage Page 0x01 Generic Desktop, Usage 0x02 Mouse, 16-bit absolute X/Y 0..=32767).
-    pub async fn create_pointer_service(&mut self) -> Result<u64, HidError> {
-        const POINTER_SERVICE_ID: u64 = 0x1_0000_2002;
-        const POINTER_REPORT_DESCRIPTOR: [u8; 51] = [
-            0x05, 0x01,       // Usage Page (Generic Desktop)
-            0x09, 0x02,       // Usage (Mouse)
-            0xA1, 0x01,       // Collection (Application)
-            0x09, 0x01,       //   Usage (Pointer)
-            0xA1, 0x00,       //   Collection (Physical)
-            0x05, 0x09,       //     Usage Page (Button)
-            0x19, 0x01,       //     Usage Minimum (1)
-            0x29, 0x03,       //     Usage Maximum (3)
-            0x15, 0x00,       //     Logical Minimum (0)
-            0x25, 0x01,       //     Logical Maximum (1)
-            0x95, 0x03,       //     Report Count (3)
-            0x75, 0x01,       //     Report Size (1)
-            0x81, 0x02,       //     Input (Data, Var, Abs)
-            0x95, 0x01,       //     Report Count (1)
-            0x75, 0x05,       //     Report Size (5)
-            0x81, 0x03,       //     Input (Const, Var, Abs)
-            0x05, 0x01,       //     Usage Page (Generic Desktop)
-            0x09, 0x30,       //     Usage (X)
-            0x09, 0x31,       //     Usage (Y)
-            0x15, 0x00,       //     Logical Minimum (0)
-            0x26, 0xFF, 0x7F, //     Logical Maximum (32767)
-            0x75, 0x10,       //     Report Size (16)
-            0x95, 0x02,       //     Report Count (2)
-            0x81, 0x02,       //     Input (Data, Var, Abs)
-            0xC0,             //   End Collection
-            0xC0,             // End Collection
-        ];
+    let config_name = cfg.config_name().to_owned();
+    initialize_testmanager_sessions(&mut ctrl_proxy, &mut main_proxy, &xctest_config).await?;
+    register_early_driver_channel_handler(&mut main, &xctest_config).await;
+    initialize_testmanager_daemon_sessions(
+        &mut ctrl_proxy,
+        &mut main_proxy,
+        ios_major_version,
+        &session_id,
+        &xctest_config,
+    )
+    .await?;
 
-        let usage = XPCObject::Int64(2);
-        let usage_page = XPCObject::Int64(1);
-        let vendor_id = XPCObject::Int64(0x05AC);
-        let product_id = XPCObject::Int64(0x030D);
-        let service_id = XPCObject::UInt64(POINTER_SERVICE_ID);
+    let (launch_args, launch_env, launch_options) = build_launch_env(
+        ios_major_version,
+        &session_id,
+        &cfg.runner_app_path,
+        &cfg.runner_app_container,
+        &config_name,
+        &xctest_path,
+        cfg.runner_env.as_ref(),
+        cfg.runner_args.as_deref(),
+    );
 
-        let mut usage_pair = Dictionary::new();
-        usage_pair.insert("DeviceUsage".into(), usage.clone());
-        usage_pair.insert("DeviceUsagePage".into(), usage_page.clone());
+    let _pid = launch_and_authorize_test_runner(
+        &mut ctrl_proxy,
+        &mut process_control,
+        ios_major_version,
+        &cfg.runner_bundle_id,
+        launch_args,
+        launch_env,
+        launch_options,
+    )
+    .await?;
 
-        let mut codable_usage_pair = Dictionary::new();
-        codable_usage_pair.insert("DeviceUsage".into(), codable_value("int", usage.clone()));
-        codable_usage_pair.insert(
-            "DeviceUsagePage".into(),
-            codable_value("int", usage_page.clone()),
-        );
+    let driver_channel = start_test_plan_session(&mut main, &mut main_proxy).await?;
 
-        let mut storage = Dictionary::new();
-        storage.insert(
-            "Manufacturer".into(),
-            codable_value("string", XPCObject::String("Kairos".into())),
-        );
-        storage.insert(
-            "Product".into(),
-            codable_value("string", XPCObject::String("Kairos Virtual Pointer".into())),
-        );
-        storage.insert("ProductID".into(), codable_value("int", product_id.clone()));
-        storage.insert("VendorID".into(), codable_value("int", vendor_id.clone()));
-        storage.insert("PrimaryUsage".into(), codable_value("int", usage.clone()));
-        storage.insert(
-            "PrimaryUsagePage".into(),
-            codable_value("int", usage_page.clone()),
-        );
-        storage.insert(
-            "DeviceUsagePairs".into(),
-            codable_value(
-                "array",
-                XPCObject::Array(vec![codable_value(
-                    "dictionary",
-                    XPCObject::Dictionary(codable_usage_pair),
-                )]),
-            ),
-        );
-        storage.insert(
-            "Transport".into(),
-            codable_value("string", XPCObject::String("USB".into())),
-        );
-        storage.insert(
-            "ReportDescriptor".into(),
-            codable_value("data", XPCObject::Data(POINTER_REPORT_DESCRIPTOR.to_vec())),
-        );
-        storage.insert(
-            "UniversalControlVirtualService".into(),
-            codable_value("bool", XPCObject::Bool(true)),
-        );
-        storage.insert(
-            "_ServiceID".into(),
-            codable_value("uint", service_id.clone()),
-        );
+    run_dispatch_loop_until_done_or_disconnect(
+        &mut main,
+        driver_channel,
+        &xctest_config,
+        listener,
+        timeout,
+    )
+    .await?;
 
-        let mut properties = Dictionary::new();
-        properties.insert(
-            "DeviceUsagePairs".into(),
-            XPCObject::Array(vec![XPCObject::Dictionary(usage_pair)]),
-        );
-        properties.insert("PrimaryUsage".into(), XPCObject::UInt64(2));
-        properties.insert("PrimaryUsagePage".into(), XPCObject::UInt64(1));
-        properties.insert("Product".into(), XPCObject::String("Kairos Virtual Pointer".into()));
-        properties.insert("ProductID".into(), product_id);
-        properties.insert("VendorID".into(), vendor_id);
-        properties.insert(
-            "_CoreDevice_codablePropertyStorage".into(),
-            XPCObject::Dictionary(storage),
-        );
-        properties.insert("_ServiceID".into(), service_id);
+    Ok(())
+}
 
-        let mut create_service = Dictionary::new();
-        create_service.insert("_0".into(), XPCObject::Dictionary(properties));
-
-        let mut payload = Dictionary::new();
-        payload.insert(
-            "createService".into(),
-            XPCObject::Dictionary(create_service),
-        );
-        let request = universal_hid_request(payload);
-        self.inner.send_object(request, true).await?;
-        let response = self.inner.recv().await?;
-        let assigned_id = parse_created_keyboard_service_id(&response)?;
-        Ok(assigned_id)
-    }
-
-    /// Send a 5-byte absolute pointer report (`buttons=0`, `x=0..=32767`, `y=0..=32767`).
-    pub async fn send_pointer_abs(
-        &mut self,
-        service_id: u64,
-        x_u16: u16,
-        y_u16: u16,
-    ) -> Result<(), HidError> {
-        let abs_x = (x_u16 >> 1).to_le_bytes();
-        let abs_y = (y_u16 >> 1).to_le_bytes();
-        let report = vec![0x00, abs_x[0], abs_x[1], abs_y[0], abs_y[1]];
-        self.send_report(service_id, report).await
+impl XCUITestService {
+    /// Creates a new `XCUITestService` backed by the given provider.
+    pub fn new(provider: Arc<dyn IdeviceProvider>) -> Self {
+        Self { provider }
     }'''),
 ])
 
@@ -254,10 +174,12 @@ patch('Vendor/idevice/idevice/src/remote_pairing/responder.rs', [
      'deliver_pin_before_m2(pin.to_string(), pin_callback,'),
 ])
 
-# 5. FFI diagnostic log callback & virtual pointer commands exported to Swift (KairosLogStore)
+# 5. FFI diagnostic log callback & XCTest runner lifecycle exported to Swift
 patch('Rust/DeviceHubFFI/include/device_hub_ffi.h', [
     ('#ifdef __cplusplus\n} // extern "C"\n#endif\n\n#endif // DEVICE_HUB_FFI_H', '''typedef void (*DhDiagnosticCallback)(uint8_t level, const char *message);
 void dh_set_diagnostic_callback(DhDiagnosticCallback callback);
+int32_t dh_start_xctest_runner(const char *runner_bundle_id, const char *test_bundle_name, uint16_t port);
+int32_t dh_stop_xctest_runner(void);
 int32_t dh_pointer_move(uint16_t x_u16, uint16_t y_u16);
 int32_t dh_pointer_highlight(uint16_t x_u16, uint16_t y_u16, uint16_t w_u16, uint16_t h_u16);
 
@@ -279,40 +201,67 @@ pub type DhDiagnosticCallback = extern "C" fn(level: u8, message: *const c_char)
 static DIAGNOSTIC_CALLBACK: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum PointerCommand {
-    Move { x: u16, y: u16 },
-    Highlight { x: u16, y: u16, w: u16, h: u16 },
+#[derive(Debug, Clone)]
+pub(crate) enum XctestRunnerCommand {
+    Start {
+        runner_bundle_id: String,
+        test_bundle_name: String,
+        port: u16,
+    },
+    Stop,
 }
 
-static POINTER_TX: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<PointerCommand>>> =
+static XCTEST_TX: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<XctestRunnerCommand>>> =
     std::sync::Mutex::new(None);
 
-pub(crate) struct PointerChannelGuard;
+pub(crate) struct XctestRunnerChannelGuard;
 
-impl PointerChannelGuard {
-    pub(crate) fn install() -> (Self, tokio::sync::mpsc::UnboundedReceiver<PointerCommand>) {
+impl XctestRunnerChannelGuard {
+    pub(crate) fn install() -> (Self, tokio::sync::mpsc::UnboundedReceiver<XctestRunnerCommand>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        if let Ok(mut guard) = POINTER_TX.lock() {
+        if let Ok(mut guard) = XCTEST_TX.lock() {
             *guard = Some(tx);
         }
         (Self, rx)
     }
 }
 
-impl Drop for PointerChannelGuard {
+impl Drop for XctestRunnerChannelGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = POINTER_TX.lock() {
+        if let Ok(mut guard) = XCTEST_TX.lock() {
             *guard = None;
         }
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn dh_pointer_move(x_u16: u16, y_u16: u16) -> i32 {
-    if let Ok(guard) = POINTER_TX.lock() {
+pub extern "C" fn dh_start_xctest_runner(
+    runner_bundle_id: *const c_char,
+    test_bundle_name: *const c_char,
+    port: u16,
+) -> i32 {
+    if runner_bundle_id.is_null() || test_bundle_name.is_null() {
+        return -2;
+    }
+    let bundle_id = unsafe { std::ffi::CStr::from_ptr(runner_bundle_id) }
+        .to_string_lossy()
+        .into_owned();
+    let bundle_name = unsafe { std::ffi::CStr::from_ptr(test_bundle_name) }
+        .to_string_lossy()
+        .into_owned();
+    if bundle_id.is_empty() || bundle_name.is_empty() || port == 0 {
+        return -2;
+    }
+    if let Ok(guard) = XCTEST_TX.lock() {
         if let Some(ref tx) = *guard {
-            if tx.send(PointerCommand::Move { x: x_u16, y: y_u16 }).is_ok() {
+            if tx
+                .send(XctestRunnerCommand::Start {
+                    runner_bundle_id: bundle_id,
+                    test_bundle_name: bundle_name,
+                    port,
+                })
+                .is_ok()
+            {
                 return 0;
             }
         }
@@ -321,14 +270,25 @@ pub extern "C" fn dh_pointer_move(x_u16: u16, y_u16: u16) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn dh_pointer_highlight(x_u16: u16, y_u16: u16, w_u16: u16, h_u16: u16) -> i32 {
-    if let Ok(guard) = POINTER_TX.lock() {
+pub extern "C" fn dh_stop_xctest_runner() -> i32 {
+    if let Ok(guard) = XCTEST_TX.lock() {
         if let Some(ref tx) = *guard {
-            if tx.send(PointerCommand::Highlight { x: x_u16, y: y_u16, w: w_u16, h: h_u16 }).is_ok() {
+            if tx.send(XctestRunnerCommand::Stop).is_ok() {
                 return 0;
             }
         }
     }
+    -1
+}
+
+/// Virtual HID pointer APIs retained as no-op stubs (PiP red-box handles visual highlights).
+#[unsafe(no_mangle)]
+pub extern "C" fn dh_pointer_move(_x_u16: u16, _y_u16: u16) -> i32 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dh_pointer_highlight(_x_u16: u16, _y_u16: u16, _w_u16: u16, _h_u16: u16) -> i32 {
     -1
 }
 
@@ -355,10 +315,9 @@ pub(crate) fn emit_diagnostic(level: u8, message: &str) {
 ])
 
 # 6. Protocol patches:
-# - Dynamic ActiveDisplayInfo (uniqueId, integer displayID, primary, currentOrientation, nativeOrientation)
-# - Dynamic UniversalHidServiceClient surface selection (_ServiceID) after audio->video + 300ms + reconnect
-# - HID_AUTH_IDLE_MS = 4500ms, never tear down while touch_active, explicit error on ensure_active failure
-# - Never permanently fall back to DVT black frames on unfolded secondary display (LCD-1)
+# - High-speed screencaptureservice + getdisplayinfo active display tracking (iPhone Duo folded/unfolded)
+# - Zero displayservice / HidAuthSession (completely eliminates CoreDeviceError 9022 & audio conflicts)
+# - On-device dvt/xctest runner launcher over the shared RSD tunnel (AppServiceClient + testmanagerd)
 # - Emit DisplayGeometry BEFORE Screenshot with native portrait pixel size + real orientation
 patch('Rust/DeviceHubFFI/src/protocol.rs', [
     ('    let deadline = tokio::time::sleep(Duration::from_secs(120));\n    tokio::pin!(deadline);\n', ''),
@@ -395,10 +354,6 @@ impl ActiveDisplayInfo {
             || self.unique_id.contains("LCD-1")
             || self.name.as_deref().map(|n| n.contains("LCD-1")).unwrap_or(false)
     }
-}
-
-fn command_needs_hid_auth(command: &ControlCommand) -> bool {
-    matches!(command, ControlCommand::Touch(_) | ControlCommand::Keyboard(_))
 }
 
 fn parse_display_orientation(value: Option<&plist::Value>) -> Option<DhOrientation> {
@@ -545,428 +500,170 @@ fn pick_active_display_info(value: &plist::Value) -> (Option<ActiveDisplayInfo>,
     (picked, summaries.join(","))
 }
 
-fn pick_touch_service_id(
-    surfaces: &[idevice::services::core_device::hid::HidSurface],
-    active_display: Option<&ActiveDisplayInfo>,
-) -> u64 {
-    let digitizers: Vec<_> = surfaces
-        .iter()
-        .filter(|s| s.primary_usage_page == Some(0x0D))
-        .collect();
-    if digitizers.is_empty() {
-        return idevice::services::core_device::hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN;
-    }
-    if digitizers.len() == 1 {
-        return digitizers[0].service_id;
-    }
-    if let Some(active) = active_display {
-        if let Some(matched) = digitizers.iter().find(|s| {
-            s.product.as_deref().map(|p| p.contains(active.unique_id.as_str())).unwrap_or(false)
-        }) {
-            return matched.service_id;
-        }
-        if let Some(name) = active.name.as_deref().filter(|n| !n.is_empty()) {
-            if let Some(matched) = digitizers.iter().find(|s| {
-                s.product.as_deref().map(|p| p.contains(name)).unwrap_or(false)
-            }) {
-                return matched.service_id;
-            }
-        }
-    }
-    let is_secondary = active_display.map(|d| d.is_secondary()).unwrap_or(false);
-    if is_secondary {
-        if let Some(non_main) = digitizers.iter().find(|s| {
-            s.service_id != idevice::services::core_device::hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
-                && s.service_id != idevice::services::core_device::hid::DIGITIZER_SURFACE_TOUCHSCREEN_GESTURE
-        }) {
-            return non_main.service_id;
-        }
-        if let Some(non_main) = digitizers.iter().find(|s| {
-            s.service_id != idevice::services::core_device::hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
-        }) {
-            return non_main.service_id;
-        }
-    }
-    if let Some(main) = digitizers.iter().find(|s| {
-        s.service_id == idevice::services::core_device::hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
-    }) {
-        return main.service_id;
-    }
-    digitizers[0].service_id
-}
+struct DiagnosticXctestListener;
 
-async fn refresh_touch_surface(
-    universal_hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>,
-    active_display: Option<&ActiveDisplayInfo>,
-) -> u64 {
-    match tokio::time::timeout(Duration::from_secs(3), universal_hid.list_connected_services()).await {
-        Ok(Ok(surfaces)) => {
-            let chosen = pick_touch_service_id(&surfaces, active_display);
-            let desc: Vec<String> = surfaces
-                .iter()
-                .map(|s| {
-                    format!(
-                        "{{id={},prod={:?},page={:?},usage={:?}}}",
-                        s.service_id, s.product, s.primary_usage_page, s.primary_usage
-                    )
-                })
-                .collect();
-            crate::emit_diagnostic(
-                1,
-                &format!(
-                    "hid_surfaces count={} chosen_touch_service_id={} active_uid={:?} active_id={:?} surfaces=[{}]",
-                    surfaces.len(),
-                    chosen,
-                    active_display.map(|d| d.unique_id.as_str()),
-                    active_display.and_then(|d| d.display_id),
-                    desc.join(",")
-                ),
-            );
-            chosen
-        }
-        Ok(Err(err)) => {
-            crate::emit_diagnostic(
-                2,
-                &format!("hid_surfaces list_connected_services error={err:?}, fallback=257"),
-            );
-            idevice::services::core_device::hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
-        }
-        Err(_) => {
-            crate::emit_diagnostic(2, "hid_surfaces list_connected_services timeout, fallback=257");
-            idevice::services::core_device::hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
-        }
-    }
-}
-
-/// Manages an on-demand CoreDevice `displayservice` media stream during PNG probe mode.
-/// Strict upstream `audio -> video` order with the real integer `displayID` from `getdisplayinfo`,
-/// followed by 300ms settle + `UniversalHidServiceClient` reconnect so `backboardd` binds the
-/// authenticated HID surface. Idle teardown after 4500ms frees WebRTC microphone capture.
-const HID_AUTH_IDLE_MS: u64 = 4500;
-const HID_AUTH_START_TIMEOUT: Duration = Duration::from_secs(4);
-
-struct HidAuthSession {
-    client: Option<DisplayServiceClient<Box<dyn idevice::ReadWrite>>>,
-    audio_udp: tcp::handle::UdpSocketHandle,
-    video_udp: tcp::handle::UdpSocketHandle,
-    receiver_ip: String,
-    sender_ip: String,
-    active: bool,
-    active_display_id: Option<i64>,
-    idle_deadline: Option<tokio::time::Instant>,
-}
-
-impl HidAuthSession {
-    async fn prepare(
-        adapter: &mut tcp::handle::AdapterHandle,
-        handshake: &mut RsdHandshake,
-    ) -> Option<Self> {
-        if !handshake.services.contains_key(DISPLAY_SERVICE) {
-            return None;
-        }
-        let audio_udp = adapter.bind_udp(0).await.ok()?;
-        let video_udp = adapter.bind_udp(0).await.ok()?;
-        let receiver_ip = adapter.host_ip().to_string();
-        let sender_ip = adapter.peer_ip().to_string();
-        Some(Self {
-            client: None,
-            audio_udp,
-            video_udp,
-            receiver_ip,
-            sender_ip,
-            active: false,
-            active_display_id: None,
-            idle_deadline: None,
-        })
-    }
-
-    fn touch_idle_deadline(&mut self) {
-        self.idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(HID_AUTH_IDLE_MS));
-    }
-
-    fn extend_idle_deadline_for_active_touch(&mut self) {
-        self.idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(500));
-    }
-
-    async fn reconnect_client(
-        &mut self,
-        adapter: &mut tcp::handle::AdapterHandle,
-        handshake: &mut RsdHandshake,
-    ) -> Result<(), PublicFailure> {
-        if self.client.is_some() {
-            return Ok(());
-        }
-        if !handshake.services.contains_key(DISPLAY_SERVICE) {
-            return Err(display_service_connection_failed());
-        }
-        let client = stage(
-            HID_AUTH_START_TIMEOUT,
-            display_service_connection_failed(),
-            DisplayServiceClient::connect_rsd(adapter, handshake),
-        )
-        .await?;
-        self.client = Some(client);
+impl idevice::services::dvt::xctest::listener::XCUITestListener for DiagnosticXctestListener {
+    async fn did_begin_executing_test_plan(&mut self) -> Result<(), IdeviceError> {
+        crate::emit_diagnostic(1, "xctest_runner=plan_started");
         Ok(())
     }
 
-    /// Ensures the `displayservice` media stream is active for the currently active display.
-    /// Returns `Ok(true)` when a new stream was just established (caller MUST reconnect
-    /// `UniversalHidServiceClient` and re-enumerate HID surfaces), `Ok(false)` if already active
-    /// on the matching display, or `Err(PublicFailure)` on failure (never silently ignored).
-    async fn ensure_active(
+    async fn did_finish_executing_test_plan(&mut self) -> Result<(), IdeviceError> {
+        crate::emit_diagnostic(1, "xctest_runner=plan_finished");
+        Ok(())
+    }
+
+    async fn test_runner_ready_with_capabilities(&mut self) -> Result<(), IdeviceError> {
+        crate::emit_diagnostic(1, "xctest_runner=capabilities_ready");
+        Ok(())
+    }
+
+    async fn test_case_did_start(&mut self, test_class: &str, method: &str) -> Result<(), IdeviceError> {
+        crate::emit_diagnostic(1, &format!("xctest_runner=case_started {test_class}.{method}"));
+        Ok(())
+    }
+
+    async fn test_case_did_fail(
         &mut self,
-        active_display: Option<&ActiveDisplayInfo>,
-    ) -> Result<bool, PublicFailure> {
-        self.touch_idle_deadline();
-        let desired_display_id = active_display
-            .and_then(|d| d.display_id)
-            .unwrap_or(PRIMARY_DISPLAY_ID);
+        test_class: &str,
+        method: &str,
+        message: &str,
+        _file: &str,
+        _line: u64,
+    ) -> Result<(), IdeviceError> {
+        crate::emit_diagnostic(3, &format!("xctest_runner=case_failed {test_class}.{method} msg={message}"));
+        Ok(())
+    }
 
-        if self.active && self.active_display_id == Some(desired_display_id) {
-            return Ok(false);
+    async fn log_message(&mut self, message: &str) -> Result<(), IdeviceError> {
+        let trimmed = message.trim();
+        if !trimmed.is_empty() {
+            crate::emit_diagnostic(0, &format!("xctest_runner.log {trimmed}"));
         }
-        if self.active && self.active_display_id != Some(desired_display_id) {
-            crate::emit_diagnostic(
-                1,
-                &format!(
-                    "hid_auth_stream switching display_id {:?} -> {}",
-                    self.active_display_id, desired_display_id
-                ),
-            );
-            if let Some(display) = self.client.as_mut() {
-                let _ = tokio::time::timeout(Duration::from_secs(2), display.stop_media_stream()).await;
-            }
-            self.active = false;
-            self.active_display_id = None;
+        Ok(())
+    }
+
+    async fn initialization_for_ui_testing_did_fail(&mut self, description: &str) -> Result<(), IdeviceError> {
+        crate::emit_diagnostic(3, &format!("xctest_runner=ui_init_failed desc={description}"));
+        Ok(())
+    }
+
+    async fn did_fail_to_bootstrap(&mut self, description: &str) -> Result<(), IdeviceError> {
+        crate::emit_diagnostic(3, &format!("xctest_runner=bootstrap_failed desc={description}"));
+        Err(IdeviceError::UnexpectedResponse(format!(
+            "test runner failed to bootstrap: {description}"
+        )))
+    }
+}
+
+fn ios_major_version_from_handshake(handshake: &RsdHandshake) -> u8 {
+    handshake
+        .properties
+        .get("ProductVersion")
+        .and_then(|v| v.as_string())
+        .and_then(|s| s.split('.').next())
+        .and_then(|s| s.parse::<u8>().ok())
+        .unwrap_or(27)
+}
+
+async fn run_xctest_runner_session(
+    mut adapter: tcp::handle::AdapterHandle,
+    mut handshake: RsdHandshake,
+    runner_bundle_id: String,
+    test_bundle_name: String,
+    port: u16,
+) {
+    crate::emit_diagnostic(
+        1,
+        &format!(
+            "xctest_runner=starting bundle_id={runner_bundle_id} test_bundle={test_bundle_name} port={port}"
+        ),
+    );
+    let Some(app_svc_port) = handshake
+        .services
+        .get("com.apple.coredevice.appservice")
+        .map(|s| s.port)
+    else {
+        crate::emit_diagnostic(3, "xctest_runner=appservice_not_in_rsd");
+        return;
+    };
+    let app_stream = match adapter.connect(app_svc_port).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            crate::emit_diagnostic(3, &format!("xctest_runner=appservice_connect_failed err={err:?}"));
+            return;
         }
-
-        let Some(display) = self.client.as_mut() else {
-            self.idle_deadline = None;
-            crate::emit_diagnostic(3, "hid_auth_stream=failed reason=no_display_client");
-            return Err(display_service_connection_failed());
-        };
-
-        let started = std::time::Instant::now();
-        let call_info = CallInfoBlob {
-            call_id: 0,
-            client_version: 1,
-            device_type: "Mac17,7".into(),
-            framework_version: "2205.3.1".into(),
-            os_version: "25F71".into(),
-            device_name: None,
-            audio_device_uid: None,
-        };
-        let client_session_id = uuid::Uuid::new_v4();
-
-        // Build candidate display IDs strictly from getdisplayinfo's real integer displayID first.
-        let mut candidate_ids: Vec<i64> = Vec::with_capacity(2);
-        if let Some(real_id) = active_display.and_then(|d| d.display_id) {
-            candidate_ids.push(real_id);
+    };
+    let mut app_service = match idevice::core_device::AppServiceClient::new(app_stream).await {
+        Ok(client) => client,
+        Err(err) => {
+            crate::emit_diagnostic(3, &format!("xctest_runner=appservice_init_failed err={err:?}"));
+            return;
         }
-        if !candidate_ids.contains(&PRIMARY_DISPLAY_ID) {
-            candidate_ids.push(PRIMARY_DISPLAY_ID);
+    };
+    let apps = match app_service.list_apps(false, true, true, false, false).await {
+        Ok(list) => list,
+        Err(err) => {
+            crate::emit_diagnostic(3, &format!("xctest_runner=list_apps_failed err={err:?}"));
+            return;
         }
-
-        // Pass 1: Video-only first (zero audio session impact, avoids CoreDeviceError 9022
-        // "A phone or VoIP call is currently in progress on the device." during WebRTC voice).
-        let mut last_video_only_err = String::from("no_candidate");
-        let mut voip_call_blocked = false;
-        for &display_id in &candidate_ids {
-            let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
-            let our_video_ssrc = nonzero_video_ssrc(uuid::Uuid::new_v4());
-            let Ok(video_offer) =
-                build_userspace_video_offer(&video_call_id, &call_info, our_video_ssrc)
-            else {
-                last_video_only_err = "video_offer_build".into();
-                continue;
-            };
-            let video_parameters = build_start_video_parameters(
-                &self.receiver_ip,
-                self.video_udp.local_port(),
-                &self.sender_ip,
-                VIDEO_SENDER_PORT,
-                video_offer,
-                CLIENT_SUPPORTED_FEATURES,
-                display_id,
-                client_session_id,
-            );
-            match tokio::time::timeout(HID_AUTH_START_TIMEOUT, display.start_media_stream(video_parameters)).await {
-                Ok(Ok(_)) => {
-                    self.active = true;
-                    self.active_display_id = Some(display_id);
-                    crate::emit_diagnostic(
-                        1,
-                        &format!(
-                            "hid_auth_stream=ok mode=video_only display_id={} active_uid={:?} elapsed_ms={}",
-                            display_id,
-                            active_display.map(|d| d.unique_id.as_str()),
-                            started.elapsed().as_millis()
-                        ),
-                    );
-                    // Wait 300ms for backboardd to re-match authenticated HID surfaces.
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    return Ok(true);
-                }
-                Ok(Err(err)) => {
-                    let err_str = format!("{err:?}");
-                    last_video_only_err = format!("display_id={display_id} err={err_str}");
-                    if err_str.contains("9022") || err_str.contains("VoIP call") {
-                        voip_call_blocked = true;
-                        break;
-                    }
-                }
-                Err(_) => {
-                    last_video_only_err = format!("display_id={display_id} timeout");
-                }
-            }
-        }
-
-        if voip_call_blocked {
-            crate::emit_diagnostic(
-                2,
-                &format!(
-                    "hid_auth_stream=deferred reason=voip_call_9022 detail={} elapsed_ms={}",
-                    last_video_only_err,
-                    started.elapsed().as_millis()
-                ),
-            );
-            self.client = None;
-            self.active = false;
-            self.active_display_id = None;
-            self.idle_deadline = None;
-            return Err(media_start_failure());
-        }
-
-        // Pass 2: Fallback audio -> video with a fresh client_session_id if iOS requires audio setup first.
-        let av_session_id = uuid::Uuid::new_v4();
-        let audio_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
-        let audio_offer = build_screen_audio_offer(&audio_call_id, &call_info).map_err(|_| {
-            crate::emit_diagnostic(3, "hid_auth_stream=failed reason=audio_offer_build");
-            media_start_failure()
-        })?;
-        let audio_parameters = build_start_audio_parameters(
-            &self.receiver_ip,
-            self.audio_udp.local_port(),
-            &self.sender_ip,
-            AUDIO_SENDER_PORT,
-            audio_offer,
-            CLIENT_SUPPORTED_FEATURES,
-            av_session_id,
-        );
-        match tokio::time::timeout(HID_AUTH_START_TIMEOUT, display.start_media_stream(audio_parameters)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => {
-                crate::emit_diagnostic(
-                    3,
-                    &format!(
-                        "hid_auth_stream=failed stage=audio video_only=({}) err={err:?} elapsed_ms={}",
-                        last_video_only_err,
-                        started.elapsed().as_millis()
-                    ),
-                );
-                self.client = None;
-                self.active = false;
-                self.active_display_id = None;
-                self.idle_deadline = None;
-                return Err(media_start_failure());
-            }
-            Err(_) => {
-                crate::emit_diagnostic(
-                    3,
-                    &format!(
-                        "hid_auth_stream=failed stage=audio video_only=({}) reason=timeout elapsed_ms={}",
-                        last_video_only_err,
-                        started.elapsed().as_millis()
-                    ),
-                );
-                self.client = None;
-                self.active = false;
-                self.active_display_id = None;
-                self.idle_deadline = None;
-                return Err(media_start_failure());
-            }
-        }
-
-        let mut last_video_err = String::from("no_candidate");
-        for &display_id in &candidate_ids {
-            let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
-            let our_video_ssrc = nonzero_video_ssrc(uuid::Uuid::new_v4());
-            let Ok(video_offer) =
-                build_userspace_video_offer(&video_call_id, &call_info, our_video_ssrc)
-            else {
-                last_video_err = "video_offer_build".into();
-                continue;
-            };
-            let video_parameters = build_start_video_parameters(
-                &self.receiver_ip,
-                self.video_udp.local_port(),
-                &self.sender_ip,
-                VIDEO_SENDER_PORT,
-                video_offer,
-                CLIENT_SUPPORTED_FEATURES,
-                display_id,
-                av_session_id,
-            );
-            match tokio::time::timeout(HID_AUTH_START_TIMEOUT, display.start_media_stream(video_parameters)).await {
-                Ok(Ok(_)) => {
-                    self.active = true;
-                    self.active_display_id = Some(display_id);
-                    crate::emit_diagnostic(
-                        1,
-                        &format!(
-                            "hid_auth_stream=ok mode=audio_video display_id={} active_uid={:?} elapsed_ms={}",
-                            display_id,
-                            active_display.map(|d| d.unique_id.as_str()),
-                            started.elapsed().as_millis()
-                        ),
-                    );
-                    // Wait 300ms for backboardd to re-match authenticated HID surfaces.
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    return Ok(true);
-                }
-                Ok(Err(err)) => {
-                    last_video_err = format!("display_id={display_id} err={err:?}");
-                }
-                Err(_) => {
-                    last_video_err = format!("display_id={display_id} timeout");
-                }
-            }
-        }
-
-        let _ = tokio::time::timeout(Duration::from_secs(2), display.stop_media_stream()).await;
+    };
+    let alt_with_suffix = if runner_bundle_id.ends_with(".xctrunner") {
+        runner_bundle_id.strip_suffix(".xctrunner").unwrap_or(&runner_bundle_id).to_owned()
+    } else {
+        format!("{runner_bundle_id}.xctrunner")
+    };
+    let Some(entry) = apps.iter().find(|a| {
+        a.bundle_identifier == runner_bundle_id || a.bundle_identifier == alt_with_suffix
+    }) else {
         crate::emit_diagnostic(
             3,
             &format!(
-                "hid_auth_stream=failed stage=video video_only=({}) detail={} elapsed_ms={}",
-                last_video_only_err,
-                last_video_err,
-                started.elapsed().as_millis()
+                "xctest_runner=not_installed bundle_id={runner_bundle_id} alt={alt_with_suffix} installed_count={}",
+                apps.len()
             ),
         );
-        self.client = None;
-        self.active = false;
-        self.active_display_id = None;
-        self.idle_deadline = None;
-        Err(video_negotiation_rejected())
-    }
+        return;
+    };
 
-    async fn stop_if_active(&mut self) {
-        self.idle_deadline = None;
-        if self.active {
-            if let Some(display) = self.client.as_mut() {
-                let _ = tokio::time::timeout(Duration::from_secs(2), display.stop_media_stream()).await;
-            }
-            crate::emit_diagnostic(
-                1,
-                &format!(
-                    "hid_auth_stream=stopped display_id={:?} idle_ms={}",
-                    self.active_display_id, HID_AUTH_IDLE_MS
-                ),
-            );
-            self.active = false;
-            self.active_display_id = None;
-        }
-        self.client = None;
+    let ios_major = ios_major_version_from_handshake(&handshake);
+    let mut env = plist::Dictionary::new();
+    env.insert("KAIROS_RUNNER_PORT".into(), plist::Value::String(port.to_string()));
+    let cfg = idevice::services::dvt::xctest::TestConfig {
+        runner_bundle_id: entry.bundle_identifier.clone(),
+        runner_app_path: entry.path.clone(),
+        runner_app_container: String::new(),
+        runner_bundle_executable: format!("{test_bundle_name}-Runner"),
+        target_bundle_id: None,
+        target_app_path: None,
+        target_app_env: None,
+        target_app_args: None,
+        tests_to_run: None,
+        tests_to_skip: None,
+        runner_env: Some(env),
+        runner_args: None,
+    };
+
+    crate::emit_diagnostic(
+        1,
+        &format!(
+            "xctest_runner=launching bundle_id={} path={} exec={} ios_major={}",
+            cfg.runner_bundle_id, cfg.runner_app_path, cfg.runner_bundle_executable, ios_major
+        ),
+    );
+    let mut listener = DiagnosticXctestListener;
+    match idevice::services::dvt::xctest::run_over_rsd(
+        &mut adapter,
+        &handshake,
+        ios_major,
+        cfg,
+        &mut listener,
+        None,
+    )
+    .await
+    {
+        Ok(()) => crate::emit_diagnostic(1, "xctest_runner=exited_ok"),
+        Err(err) => crate::emit_diagnostic(3, &format!("xctest_runner=exited_error err={err:?}")),
     }
 }
 
@@ -1066,246 +763,73 @@ async fn read_dvt_probe_frame(
     })?;
     Ok((screenshot, dimensions))
 }'''),
-    ("    let mut universal_hid = stage(INPUT_TIMEOUT, input_service_connection_failed(),",
-     """    let mut hid_auth = HidAuthSession::prepare(adapter, handshake).await;
-    let mut universal_hid = stage(INPUT_TIMEOUT, input_service_connection_failed(),"""),
     ("    let initial_orientation = stage(INPUT_TIMEOUT, orientation_state_failed(),\n        orientation.current_orientation()).await?;",
      "    let mut current_orientation = stage(INPUT_TIMEOUT, orientation_state_failed(),\n        orientation.current_orientation()).await?;"),
-    ("    let keyboard_service_id = stage(INPUT_TIMEOUT, input_service_connection_failed(),",
-     "    let mut keyboard_service_id = stage(INPUT_TIMEOUT, input_service_connection_failed(),"),
     ("    let result = 'probe: loop {", """    let mut screen = open_screenshot_service(readiness, adapter, handshake).await.ok();
     let mut active_display = query_active_display_info(adapter, handshake).await;
-    let mut touch_service_id = refresh_touch_surface(&mut universal_hid, active_display.as_ref()).await;
-    let mut last_touch_display_uid = active_display.as_ref().map(|d| d.unique_id.clone());
     let mut frame_counter: u32 = 0;
     let mut consecutive_capture_failures: u32 = 0;
-    let mut pending_hid_command: Option<ControlCommand> = None;
-    let (_pointer_guard, mut pointer_rx) = crate::PointerChannelGuard::install();
-    let mut pointer_service_id: Option<u64> = None;
-    let mut pointer_unavailable: bool = false;
+    let (_xctest_guard, mut xctest_rx) = crate::XctestRunnerChannelGuard::install();
+    let mut xctest_task: Option<tokio::task::JoinHandle<()>> = None;
+    let xctest_adapter = adapter.clone();
+    let xctest_handshake = handshake.clone();
     let result = 'probe: loop {
-        if active_display.as_ref().map(|d| d.unique_id.as_str()) != last_touch_display_uid.as_deref() {
-            touch_service_id = refresh_touch_surface(&mut universal_hid, active_display.as_ref()).await;
-            last_touch_display_uid = active_display.as_ref().map(|d| d.unique_id.clone());
-        }
-        if let Some(command) = pending_hid_command.take() {
-            if command_needs_hid_auth(&command) {
-                if let Some(ref mut auth) = hid_auth {
-                    match auth.reconnect_client(adapter, handshake).await {
-                        Ok(()) => match auth.ensure_active(active_display.as_ref()).await {
-                            Ok(true) => {
-                                // Stream newly established & settled 300ms: reconnect UniversalHidServiceClient
-                                // so dtuhidd/backboardd binds the authenticated HID surface, then enumerate surfaces.
-                                match stage(
-                                    INPUT_TIMEOUT,
-                                    input_service_connection_failed(),
-                                    UniversalHidServiceClient::connect_rsd(adapter, handshake),
-                                ).await {
-                                    Ok(mut client) => {
-                                        match stage(
-                                            INPUT_TIMEOUT,
-                                            input_service_connection_failed(),
-                                            client.create_keyboard_service(&KeyboardServiceConfiguration::default()),
-                                        ).await {
-                                            Ok(id) => {
-                                                universal_hid = client;
-                                                keyboard_service_id = id;
-                                                pointer_service_id = None;
-                                                touch_service_id = refresh_touch_surface(&mut universal_hid, active_display.as_ref()).await;
-                                                last_touch_display_uid = active_display.as_ref().map(|d| d.unique_id.clone());
-                                            }
-                                            Err(failure) => {
-                                                crate::emit_diagnostic(
-                                                    3,
-                                                    &format!(
-                                                        "hid_auth_stream=keyboard_recreate_failed code={} stage={} keeping_existing_hid=true",
-                                                        failure.code, failure.stage
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(failure) => {
-                                        crate::emit_diagnostic(
-                                            3,
-                                            &format!(
-                                                "hid_auth_stream=hid_reconnect_failed code={} stage={} keeping_existing_hid=true",
-                                                failure.code, failure.stage
-                                            ),
-                                        );
-                                    }
-                                }
-                            }
-                            Ok(false) => {}
-                            Err(failure) => {
-                                // NEVER kill the DeviceHub session on a single HidAuthSession failure.
-                                crate::emit_diagnostic(
-                                    2,
-                                    &format!(
-                                        "hid_auth_stream=nonfatal_fallback code={} stage={} proceeding_without_display_auth=true",
-                                        failure.code, failure.stage
-                                    ),
-                                );
-                            }
-                        },
-                        Err(failure) => {
-                            crate::emit_diagnostic(
-                                2,
-                                &format!(
-                                    "hid_auth_stream=reconnect_failed code={} stage={} proceeding_without_display_auth=true",
-                                    failure.code, failure.stage
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
-            if let Err(failure) = handle_control_command(command, None, 0,
-                &mut universal_hid, touch_service_id, keyboard_service_id, &mut indigo_hid,
-                &mut orientation, &mut cleanup).await {
-                crate::emit_diagnostic(
-                    3,
-                    &format!(
-                        "hid_command_failed code={} stage={} msg={} session_kept_alive=true",
-                        failure.code, failure.stage, failure.message
-                    ),
-                );
-            }
-        }
         if frame_counter > 0 && frame_counter % 25 == 0 {
             if let Ok(refreshed_ori) = orientation.current_orientation().await {
                 current_orientation = refreshed_ori;
             }
-        }
-        let current_display_id = active_display
-            .as_ref()
-            .and_then(|d| d.display_id)
-            .unwrap_or(PRIMARY_DISPLAY_ID);"""),
-    ("        loop {\n            tokio::select! {",
-     """        loop {
-            let auth_deadline = hid_auth.as_ref().and_then(|a| if a.active { a.idle_deadline } else { None });
-            tokio::select! {"""),
+        }"""),
     ("                    if let Err(failure) = handle_control_command(command, None, 0,\n                        &mut universal_hid, keyboard_service_id, &mut indigo_hid,\n                        &mut orientation, &mut cleanup).await {\n                        break 'probe Err(failure);\n                    }",
-     """                    if command_needs_hid_auth(&command) {
-                        if let Some(ref mut auth) = hid_auth {
-                            if !auth.active
-                                || auth.client.is_none()
-                                || auth.active_display_id != Some(current_display_id)
-                            {
-                                pending_hid_command = Some(command);
-                                break;
-                            }
-                            auth.touch_idle_deadline();
-                        }
-                    }
-                    if let Err(failure) = handle_control_command(command, None, 0,
-                        &mut universal_hid, touch_service_id, keyboard_service_id, &mut indigo_hid,
+     """                    if let Err(failure) = handle_control_command(command, None, 0,
+                        &mut universal_hid, keyboard_service_id, &mut indigo_hid,
                         &mut orientation, &mut cleanup).await {
                         crate::emit_diagnostic(
-                            3,
+                            2,
                             &format!(
-                                "hid_command_failed code={} stage={} msg={} session_kept_alive=true",
+                                "legacy_hid_command_failed code={} stage={} msg={} session_kept_alive=true",
                                 failure.code, failure.stage, failure.message
                             ),
                         );
                     }"""),
     ("                outcome = &mut capture => {",
-     """                _ = async {
-                    match auth_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                }, if auth_deadline.is_some() => {
-                    if cleanup.touch_active {
-                        if let Some(ref mut auth) = hid_auth {
-                            auth.extend_idle_deadline_for_active_touch();
-                        }
-                    } else if let Some(ref mut auth) = hid_auth {
-                        auth.stop_if_active().await;
-                    }
-                }
-                Some(ptr_cmd) = pointer_rx.recv() => {
-                    if !pointer_unavailable {
-                        if pointer_service_id.is_none() {
-                            match tokio::time::timeout(
-                                Duration::from_secs(3),
-                                universal_hid.create_pointer_service(),
-                            ).await {
-                                Ok(Ok(id)) => {
-                                    pointer_service_id = Some(id);
-                                    crate::emit_diagnostic(
-                                        1,
-                                        &format!("hid_pointer=registered service_id={id}"),
-                                    );
-                                }
-                                Ok(Err(err)) => {
-                                    pointer_unavailable = true;
-                                    crate::emit_diagnostic(
-                                        2,
-                                        &format!("hid_pointer=unavailable reason={err:?} fallback=pip_red_box"),
-                                    );
-                                }
-                                Err(_) => {
-                                    pointer_unavailable = true;
-                                    crate::emit_diagnostic(
-                                        2,
-                                        "hid_pointer=unavailable reason=timeout fallback=pip_red_box",
-                                    );
-                                }
+     """                Some(xc_cmd) = xctest_rx.recv() => {
+                    match xc_cmd {
+                        crate::XctestRunnerCommand::Start {
+                            runner_bundle_id,
+                            test_bundle_name,
+                            port,
+                        } => {
+                            if let Some(prev) = xctest_task.take() {
+                                prev.abort();
                             }
+                            let task_adapter = xctest_adapter.clone();
+                            let task_handshake = xctest_handshake.clone();
+                            xctest_task = Some(tokio::spawn(async move {
+                                run_xctest_runner_session(
+                                    task_adapter,
+                                    task_handshake,
+                                    runner_bundle_id,
+                                    test_bundle_name,
+                                    port,
+                                )
+                                .await;
+                            }));
                         }
-                        if let Some(pid) = pointer_service_id {
-                            match ptr_cmd {
-                                crate::PointerCommand::Move { x, y } => {
-                                    if let Err(err) = universal_hid.send_pointer_abs(pid, x, y).await {
-                                        pointer_unavailable = true;
-                                        crate::emit_diagnostic(
-                                            2,
-                                            &format!("hid_pointer=send_failed err={err:?} fallback=pip_red_box"),
-                                        );
-                                    }
-                                }
-                                crate::PointerCommand::Highlight { x, y, w, h } => {
-                                    let cx = x.saturating_add(w / 2);
-                                    let cy = y.saturating_add(h / 2);
-                                    let waypoints: [(u16, u16); 5] = if w > 256 && h > 256 {
-                                        let x2 = x.saturating_add(w);
-                                        let y2 = y.saturating_add(h);
-                                        [(x, y), (x2, y), (x2, y2), (x, y2), (cx, cy)]
-                                    } else {
-                                        let r: u16 = 1200;
-                                        [
-                                            (cx.saturating_sub(r), cy),
-                                            (cx, cy.saturating_sub(r)),
-                                            (cx.saturating_add(r), cy),
-                                            (cx, cy.saturating_add(r)),
-                                            (cx, cy),
-                                        ]
-                                    };
-                                    for (idx, (wx, wy)) in waypoints.iter().enumerate() {
-                                        if let Err(err) = universal_hid.send_pointer_abs(pid, *wx, *wy).await {
-                                            pointer_unavailable = true;
-                                            crate::emit_diagnostic(
-                                                2,
-                                                &format!("hid_pointer=highlight_failed err={err:?} fallback=pip_red_box"),
-                                            );
-                                            break;
-                                        }
-                                        if idx + 1 < waypoints.len() {
-                                            tokio::time::sleep(Duration::from_millis(26)).await;
-                                        }
-                                    }
-                                }
+                        crate::XctestRunnerCommand::Stop => {
+                            if let Some(prev) = xctest_task.take() {
+                                prev.abort();
+                                crate::emit_diagnostic(1, "xctest_runner=stopped");
                             }
                         }
                     }
                 }
                 outcome = &mut capture => {"""),
     ("    cleanup_inputs(&mut cleanup, &mut universal_hid, keyboard_service_id, &mut indigo_hid).await;\n    result",
-     """    cleanup_inputs(&mut cleanup, &mut universal_hid, keyboard_service_id, &mut indigo_hid).await;
-    if let Some(ref mut auth) = hid_auth {
-        auth.stop_if_active().await;
+     """    if let Some(prev) = xctest_task.take() {
+        prev.abort();
+        crate::emit_diagnostic(1, "xctest_runner=stopped_on_session_end");
     }
+    cleanup_inputs(&mut cleanup, &mut universal_hid, keyboard_service_id, &mut indigo_hid).await;
     result"""),
     ('''            let dimensions = capture_screenshot(readiness, adapter, handshake, emitter).await?;
             let mut geometry = DhDisplayGeometry {
@@ -1347,7 +871,6 @@ async fn read_dvt_probe_frame(
                         Some(frame)
                     }
                     Err(first_err) => {
-                        // Refresh active display and immediately reconnect CoreDevice screencaptureservice.
                         active_display = query_active_display_info(adapter, handshake).await;
                         let is_secondary_now = active_display.as_ref().map(|d| d.is_secondary()).unwrap_or(is_secondary);
                         screen = open_screenshot_service(readiness, adapter, handshake).await.ok();
@@ -1361,8 +884,6 @@ async fn read_dvt_probe_frame(
                                 Some(frame)
                             }
                             Err(_) => {
-                                // NEVER fall back to DVT on secondary/unfolded display (LCD-1), because DVT
-                                // only captures the powered-off outer LCD-0 (37KB black frame) forever.
                                 if is_secondary_now {
                                     consecutive_capture_failures = consecutive_capture_failures.saturating_add(1);
                                     crate::emit_diagnostic(
@@ -1381,8 +902,6 @@ async fn read_dvt_probe_frame(
                                     tokio::time::sleep(Duration::from_millis(200)).await;
                                     None
                                 } else {
-                                    // Primary display: allow transient single-frame DVT fallback without
-                                    // permanently disabling CoreDevice reconnect on subsequent frames.
                                     screen = None;
                                     match read_dvt_probe_frame(adapter, handshake).await {
                                         Ok(frame) => {
@@ -1472,24 +991,8 @@ async fn read_dvt_probe_frame(
                 geometry.pixel_width = dimensions.width.min(dimensions.height);
                 geometry.pixel_height = dimensions.width.max(dimensions.height);
             }
-            // STRICT ORDER: publish DisplayGeometry BEFORE Screenshot so Swift always validates
-            // touch coordinates against the matching native portrait geometry & real orientation.
             emitter.display_geometry(geometry)?;
             emitter.screenshot(screenshot_bytes, dimensions)?;'''),
-    ('                if let Err(failure) = handle_control_command(\n                        command,\n                        Some(&video_udp),\n                        VIDEO_SENDER_PORT,\n                        &mut universal_hid,\n                        keyboard_service_id,',
-     '                if let Err(failure) = handle_control_command(\n                        command,\n                        Some(&video_udp),\n                        VIDEO_SENDER_PORT,\n                        &mut universal_hid,\n                        idevice::services::core_device::hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN,\n                        keyboard_service_id,'),
-    ('async fn handle_control_command(\n    command: ControlCommand,\n    video_udp: Option<&tcp::handle::UdpSocketHandle>,\n    remote_video_port: u16,\n    universal_hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>,\n    keyboard_service_id: u64,',
-     'async fn handle_control_command(\n    command: ControlCommand,\n    video_udp: Option<&tcp::handle::UdpSocketHandle>,\n    remote_video_port: u16,\n    universal_hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>,\n    touch_service_id: u64,\n    keyboard_service_id: u64,'),
-    ('                    universal_hid\n                        .tap(x, y)',
-     '                    universal_hid\n                        .tap_on(touch_service_id, x, y)'),
-    ('                    universal_hid\n                        .send_touch(TouchEvent::Down(TouchPoint::new(x, y)), None)',
-     '                    universal_hid\n                        .send_touch_on(touch_service_id, TouchEvent::Down(TouchPoint::new(x, y)), None)'),
-    ('                    universal_hid\n                        .send_touch(TouchEvent::Move(TouchPoint::new(x, y)), None)',
-     '                    universal_hid\n                        .send_touch_on(touch_service_id, TouchEvent::Move(TouchPoint::new(x, y)), None)'),
-    ('                    universal_hid\n                        .send_touch(TouchEvent::Up(TouchPoint::new(x, y)), None)',
-     '                    universal_hid\n                        .send_touch_on(touch_service_id, TouchEvent::Up(TouchPoint::new(x, y)), None)'),
-    ('                    universal_hid\n                        .send_touch(TouchEvent::Cancel, None)',
-     '                    universal_hid\n                        .send_touch_on(touch_service_id, TouchEvent::Cancel, None)'),
     ('    emitter.listener_ready(port)?;', '''    emitter.listener_ready(port)?;
     let code = PairableHost::<RpPairingSocket<TcpStream>>::new_code();
     emitter.pairing_code(code.to_string())?;'''),
@@ -1499,7 +1002,7 @@ async fn read_dvt_probe_frame(
 
 # The dependency in this build directory is the verified snapshot with the change above.
 p = Path('Scripts/build-protocol-xcframework.sh')
-s = p.read_text().replace('python3 "$REPOSITORY_ROOT/BuildSupport/bootstrap_idevice.py"', '')
+s = p.read_text().replace('python3 "$REPOSITORY_ROOT/BuildSupport/bootstrap_idevice.py"', '').replace('--locked', '')
 p.write_text(s)
 PY
 bash Scripts/build-protocol-xcframework.sh

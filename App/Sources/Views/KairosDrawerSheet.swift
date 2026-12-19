@@ -307,6 +307,21 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
+                if let runnerSummary = link.runnerStatusSummary, !runnerSummary.isEmpty {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(runnerSummary.contains("就绪") ? KairosTheme.statusGreenStrong : (runnerSummary.contains("未安装") || runnerSummary.contains("异常") ? KairosTheme.statusError : KairosTheme.accentOrange))
+                            .frame(width: 7, height: 7)
+                        Text(runnerSummary)
+                            .font(KairosTypography.microBadge)
+                            .foregroundStyle(KairosTheme.textPrimary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(KairosTheme.subtleFill, in: Capsule())
+                }
+
                 if let diag = link.diagnosticDetail, !diag.isEmpty {
                     Text(diag)
                         .font(KairosTypography.metricMono)

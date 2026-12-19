@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-19
+
+### Added
+- **On-Device `dvt/xctest` + `KairosRunner` (`io.haipro.kairos.runner`) UI Automation Engine**:
+  - Added UI Testing Bundle target `KairosRunner` (`KairosRunner-Runner.app`) with a zero-dependency `Network.framework` (`NWListener`) JSON HTTP server on `127.0.0.1:8789` (`/health`, `/tap`, `/doubleTap`, `/longPress`, `/drag`, `/type`, `/key`, `/home`, `/shutdown`), supporting native iPhone Duo folded/unfolded screens and full Unicode / Chinese text input via `testmanagerd` / `XCTRunnerDaemonSession`.
+  - Enabled `idevice`'s `xctest` feature in `Scripts/devicehub/build-pairing.sh`, added `run_over_rsd` reusing the active RemotePairing RSD tunnel (`AppServiceClient` + `dtservicehub` + `com.apple.dt.testmanagerd.remote`), and exported `dh_start_xctest_runner` / `dh_stop_xctest_runner` in `DeviceHubFFI.xcframework` (`arm64 iOS 27 + arm64 Simulator 27`).
+  - Added `XCTestRunnerClient` & `XCTestRunnerBootstrapper` in `KairosDriver` with full unit tests, and routed all touch, gesture, key, Home, and native Chinese/Unicode text actions through `XCTestRunnerClient` in `DeviceHubPhoneConnection` + `DriverPhoneControl` while preserving `DeviceHub` high-speed `getdisplayinfo` + `screencaptureservice`, `RemoteIO + Mode.default` voice, PiP Chinese/red-box annotations, Dynamic Island, and auto-connect loopback.
+  - Surfaced live `XCTest Runner 就绪 / 正在拉起 / 未安装 Runner` status in the Drawer phone card and `KairosLogStore`.
+
+### Removed
+- Removed the legacy `HidAuthSession` (`displayservice` media-stream authentication path) from `DeviceHubFFI`, permanently eliminating `CoreDeviceError 9022` and `dtuhidd` input blockers.
+
 ## [0.1.13] - 2026-12-19
 
 ### Added

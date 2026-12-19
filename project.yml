@@ -10,8 +10,8 @@ settings:
   base:
     DEVELOPMENT_TEAM: 79G6523CV6          # CyberPoet LLC (public team id, not a secret)
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "0.1.13"
-    CURRENT_PROJECT_VERSION: "14"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "15"
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -225,6 +225,32 @@ targets:
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
 
+  KairosRunner:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: KairosRunner
+    dependencies:
+      - target: KairosApp
+      - sdk: Network.framework
+      - sdk: UIKit.framework
+    info:
+      path: KairosRunner/Info.plist
+      properties:
+        CFBundleDisplayName: KairosRunner
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSLocalNetworkUsageDescription: KairosRunner 在本机回环端口提供 UI 自动化事件服务。
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.haipro.kairos.runner
+        TEST_TARGET_NAME: KairosApp
+        USES_XCTRUNNER: YES
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+
 schemes:
   KairosApp:
     build:
@@ -234,3 +260,10 @@ schemes:
       config: Debug
     archive:
       config: Release
+  KairosRunner:
+    build:
+      targets:
+        KairosRunner: [running, testing]
+    test:
+      targets:
+        - KairosRunner

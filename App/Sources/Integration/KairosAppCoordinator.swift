@@ -647,6 +647,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             )
             hub.onStateChange = { [weak self] state in self?.apply(phoneState: state) }
             hub.onStatusDetail = { [weak self] step in self?.apply(phoneStepDetail: step) }
+            hub.onRunnerStateChange = { [weak self] runnerState in self?.apply(runnerState: runnerState) }
             hub.onHIDCommandSent = { [weak self] in self?.schedulePostHIDAudioRecovery() }
             deviceHub = hub
             if phoneDriver == nil { phoneDriver = hub }
@@ -687,6 +688,29 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         }
     }
 
+    private func apply(runnerState: XCTestRunnerState) {
+        guard phoneLink.stage == .ready else { return }
+        let detail: String = switch runnerState {
+        case .ready:
+            "开发者服务与 XCTest Runner 已就绪：支持双屏触控、拖拽与原生中文输入"
+        case .launching:
+            "开发者服务已连接 · 正在拉起机内 KairosRunner…"
+        case .notInstalled:
+            "开发者服务已连接，但未检测到 KairosRunner：请安装 KairosRunner 包以启用触控"
+        case .failed(let reason):
+            "开发者服务已连接，XCTest Runner 异常：\(reason)"
+        case .idle:
+            "开发者服务已就绪：Kairos 可以截屏并操控这台 iPhone"
+        }
+        phoneLink = KairosPhoneLinkStatus(
+            stage: .ready,
+            detail: detail,
+            pairingCode: phoneLink.pairingCode,
+            diagnosticDetail: phoneLink.diagnosticDetail,
+            runnerStatusSummary: runnerState.summary
+        )
+    }
+
     private func apply(phoneState state: PhoneConnectionState) {
         switch state {
         case .idle:
@@ -723,7 +747,12 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         case .ready:
             let wasAuto = autoConnect.inFlight
             autoConnect.markConnected()
-            phoneLink = KairosPhoneLinkStatus(stage: .ready, detail: "开发者服务已就绪：Kairos 可以截屏并操控这台 iPhone")
+            let runnerSummary = deviceHub?.runnerState.summary
+            phoneLink = KairosPhoneLinkStatus(
+                stage: .ready,
+                detail: "开发者服务已就绪：正在确认 XCTest Runner 状态…",
+                runnerStatusSummary: runnerSummary
+            )
             isConnected = true
             if wasAuto {
                 KairosLog.info(.device, source: "Coordinator", "autoConnect succeeded", metadata: [

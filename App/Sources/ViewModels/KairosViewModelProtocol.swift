@@ -299,12 +299,21 @@ public struct KairosPhoneLinkStatus: Equatable, Sendable {
     public let pairingCode: String?
     /// Exact stage trace or NSError domain/code detail surfaced directly to the user.
     public let diagnosticDetail: String?
+    /// Live status of the on-device `KairosRunner` (`dvt/xctest` UI Testing Runner).
+    public let runnerStatusSummary: String?
 
-    public init(stage: Stage, detail: String, pairingCode: String? = nil, diagnosticDetail: String? = nil) {
+    public init(
+        stage: Stage,
+        detail: String,
+        pairingCode: String? = nil,
+        diagnosticDetail: String? = nil,
+        runnerStatusSummary: String? = nil
+    ) {
         self.stage = stage
         self.detail = detail
         self.pairingCode = pairingCode
         self.diagnosticDetail = diagnosticDetail
+        self.runnerStatusSummary = runnerStatusSummary
     }
 
     public var isReady: Bool { stage == .ready }
@@ -319,7 +328,7 @@ public struct KairosPhoneLinkStatus: Equatable, Sendable {
         case .connecting: return "连接中"
         case .pairingRequired: return "需要配对"
         case .pairing: return pairingCode ?? "配对中"
-        case .ready: return "已连接"
+        case .ready: return runnerStatusSummary ?? "已连接"
         case .needsAction: return "需要处理"
         case .stopping: return "断开中"
         }

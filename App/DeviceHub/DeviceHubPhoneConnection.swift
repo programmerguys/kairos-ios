@@ -26,15 +26,31 @@ import os
 import UIKit
 import UniformTypeIdentifiers
 
-/// Hardware buttons and special keys a driver may offer beyond touch and printable ASCII text.
+/// Hardware buttons, special keys, and XCTest Runner direct input actions.
 @MainActor protocol PhoneHardwareButtons: AnyObject {
     func pressHome() async throws
     func pressReturn() async throws
     func pressKey(_ key: SpecialKey) async throws
 }
 
+/// High-level normalized touch, gesture, and native Unicode/Chinese input routed to `KairosRunner` (`dvt/xctest`).
+@MainActor protocol PhoneXCTestActions: PhoneHardwareButtons {
+    var runnerState: XCTestRunnerState { get }
+    func tap(nx: Double, ny: Double) async throws
+    func doubleTap(nx: Double, ny: Double) async throws
+    func longPress(nx: Double, ny: Double, duration: Double) async throws
+    func drag(fromX: Double, fromY: Double, toX: Double, toY: Double, duration: Double) async throws
+    func typeText(_ text: String) async throws
+}
+
 @_silgen_name("dh_set_diagnostic_callback")
 private func dh_set_diagnostic_callback(_ callback: (@convention(c) (UInt8, UnsafePointer<CChar>?) -> Void)?)
+
+@_silgen_name("dh_start_xctest_runner")
+private func dh_start_xctest_runner(_ runnerBundleID: UnsafePointer<CChar>, _ testBundleName: UnsafePointer<CChar>, _ port: UInt16) -> Int32
+
+@_silgen_name("dh_stop_xctest_runner")
+private func dh_stop_xctest_runner() -> Int32
 
 @_silgen_name("dh_pointer_move")
 private func dh_pointer_move(_ x: UInt16, _ y: UInt16) -> Int32
@@ -43,10 +59,23 @@ private func dh_pointer_move(_ x: UInt16, _ y: UInt16) -> Int32
 private func dh_pointer_highlight(_ x: UInt16, _ y: UInt16, _ w: UInt16, _ h: UInt16) -> Int32
 
 private enum DeviceHubFFIDiagnosticsBridge {
+    private static let notInstalledLock = OSAllocatedUnfairLock(initialState: false)
+
+    static var sawRunnerNotInstalled: Bool {
+        notInstalledLock.withLock { $0 }
+    }
+
+    static func resetRunnerNotInstalledFlag() {
+        notInstalledLock.withLock { $0 = false }
+    }
+
     private static let installed: Bool = {
         dh_set_diagnostic_callback { level, cMessage in
             guard let cMessage else { return }
             let message = String(cString: cMessage)
+            if message.contains("xctest_runner=not_installed") {
+                notInstalledLock.withLock { $0 = true }
+            }
             switch level {
             case 0:
                 KairosLog.debug(.device, source: "DeviceHubFFI", message)
@@ -75,13 +104,16 @@ private enum DeviceHubFFIDiagnosticsBridge {
 /// send()     ─▶ DeviceCommand (tap / touch / key / release) in the frame's pixel space
 /// ```
 @MainActor
-final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
+final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
     struct Configuration: Sendable {
         var appName = "Kairos"
         var providerBundleIdentifier = "io.haipro.kairos.tunnel"
         /// Keep stable between releases: it names the Keychain vault holding the pairing record.
         var pairingService = "io.haipro.kairos.devicehub.pairing"
         var tunnel: TunnelConfiguration = .standard
+        var runnerBundleIdentifier = "io.haipro.kairos.runner.xctrunner"
+        var runnerTestBundleName = "KairosRunner"
+        var runnerPort: UInt16 = XCTestRunnerClient.defaultPort
     }
 
     enum Failure: Error, LocalizedError {
@@ -96,12 +128,26 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
     }
 
     let backend: PhoneControlBackend = .developerServices
+    private let configuration: Configuration
     private let driver: NativeConnectionDriver
     private let setup: PhoneConnectionSetup
+    private let runnerClient: XCTestRunnerClient
+    private var runnerBootstrapTask: Task<XCTestRunnerHealth, Error>?
+    private var externalStateHandler: ((PhoneConnectionState) -> Void)?
     private var lastHIDDispatchedAt: Date?
 
+    private(set) var runnerState: XCTestRunnerState = .idle {
+        didSet {
+            if oldValue != runnerState {
+                KairosLog.info(.device, source: "XCTestRunner", "State -> \(runnerState.summary)")
+                onRunnerStateChange?(runnerState)
+            }
+        }
+    }
+    var onRunnerStateChange: ((XCTestRunnerState) -> Void)?
+
     var state: PhoneConnectionState { setup.state }
-    var inputReady: Bool { driver.inputReady }
+    var inputReady: Bool { driver.inputReady || runnerState.isReady }
     var currentScreenSize: PhoneScreenSize? {
         driver.latestFrame.map { PhoneScreenSize(width: $0.image.width, height: $0.image.height) }
     }
@@ -110,8 +156,8 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
         driver.latestFrame.map { ($0.image, $0.metadata.receivedAt) }
     }
     var onStateChange: ((PhoneConnectionState) -> Void)? {
-        get { setup.onChange }
-        set { setup.onChange = newValue }
+        get { externalStateHandler }
+        set { externalStateHandler = newValue }
     }
     var onStatusDetail: ((String) -> Void)? {
         get { driver.onStatusDetail }
@@ -151,7 +197,23 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
             loopbackMode: loopbackMode,
             vpnDetector: vpnDetector,
             probe: probe)
+        self.configuration = configuration
+        self.runnerClient = XCTestRunnerClient(
+            baseURL: URL(string: "http://127.0.0.1:\(configuration.runnerPort)") ?? XCTestRunnerClient.defaultBaseURL
+        )
         setup = PhoneConnectionSetup(driver: driver)
+        setup.onChange = { [weak self] newState in
+            guard let self else { return }
+            self.externalStateHandler?(newState)
+            switch newState {
+            case .ready:
+                self.startRunnerInBackgroundIfNeeded()
+            case .idle, .stopping, .needsAction:
+                self.stopRunnerSession()
+            default:
+                break
+            }
+        }
     }
 
     // MARK: Setup flow
@@ -169,7 +231,68 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
     /// Privacy & Security ▸ Developer Mode, then continues straight into a connection.
     func pair() { setup.pair() }
 
-    func disconnect() async { await setup.disconnect() }
+    func disconnect() async {
+        stopRunnerSession()
+        await setup.disconnect()
+    }
+
+    // MARK: XCTest Runner Lifecycle
+
+    private func startRunnerInBackgroundIfNeeded() {
+        guard !runnerState.isReady, runnerBootstrapTask == nil else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = try? await self.ensureRunnerReady()
+        }
+    }
+
+    private func stopRunnerSession() {
+        runnerBootstrapTask?.cancel()
+        runnerBootstrapTask = nil
+        _ = dh_stop_xctest_runner()
+        if runnerState != .idle {
+            runnerState = .idle
+        }
+    }
+
+    @discardableResult
+    func ensureRunnerReady() async throws -> XCTestRunnerHealth {
+        if case .ready(let w, let h, let o) = runnerState {
+            return XCTestRunnerHealth(ok: true, width: w, height: h, orientation: o)
+        }
+        if let existing = runnerBootstrapTask {
+            return try await existing.value
+        }
+        let client = runnerClient
+        let bundleID = configuration.runnerBundleIdentifier
+        let testBundleName = configuration.runnerTestBundleName
+        let port = configuration.runnerPort
+        DeviceHubFFIDiagnosticsBridge.resetRunnerNotInstalledFlag()
+
+        let task = Task<XCTestRunnerHealth, Error> { @MainActor [weak self] in
+            defer { self?.runnerBootstrapTask = nil }
+            return try await XCTestRunnerBootstrapper.ensureReady(
+                client: client,
+                launch: {
+                    bundleID.withCString { bPtr in
+                        testBundleName.withCString { tPtr in
+                            dh_start_xctest_runner(bPtr, tPtr, port)
+                        }
+                    }
+                },
+                isNotInstalled: { DeviceHubFFIDiagnosticsBridge.sawRunnerNotInstalled },
+                pollInterval: .milliseconds(300),
+                maxAttempts: 50,
+                onState: { [weak self] newState in
+                    Task { @MainActor in
+                        self?.runnerState = newState
+                    }
+                }
+            )
+        }
+        runnerBootstrapTask = task
+        return try await task.value
+    }
 
     // MARK: PhoneControlDriver
 
@@ -211,51 +334,114 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneHardwareButtons {
     }
 
     func send(_ event: PhoneInputEvent) async throws {
-        guard let session = driver.session, let frame = driver.latestFrame else { throw Failure.noSession }
-        let meta = frame.metadata
-        let displayW = frame.image.width, displayH = frame.image.height
-        let nativeTarget = Self.nativePortraitSize(for: meta.pixelSize, orientation: meta.orientation)
-        let command = Self.nativeCommand(event, targetPixels: nativeTarget, orientation: meta.orientation)
-        KairosLog.info(.device, source: "DeviceHub", "HID send: \(Self.describeInput(event, width: displayW, height: displayH))", metadata: [
-            "ori": "\(meta.orientation)",
-            "target": "\(nativeTarget.width)x\(nativeTarget.height)",
-            "img": "\(displayW)x\(displayH)"
+        guard state.isReady else { throw Failure.noSession }
+        _ = try await ensureRunnerReady()
+        switch event {
+        case let .tap(x, y):
+            try await tap(nx: x, ny: y)
+        case let .character(character):
+            try await typeText(String(character))
+        case .touch, .releaseAll:
+            // High-level gestures are routed through `drag` / `longPress` on `PhoneXCTestActions`.
+            break
+        }
+    }
+
+    func tap(nx: Double, ny: Double) async throws {
+        guard state.isReady else { throw Failure.noSession }
+        _ = try await ensureRunnerReady()
+        KairosLog.info(.device, source: "XCTestRunner", "tap", metadata: [
+            "nx": String(format: "%.3f", nx),
+            "ny": String(format: "%.3f", ny)
         ])
-        try await session.command(command)
+        try await runnerClient.tap(nx: nx, ny: ny)
+        lastHIDDispatchedAt = Date()
+        onHIDCommandSent?()
+    }
+
+    func doubleTap(nx: Double, ny: Double) async throws {
+        guard state.isReady else { throw Failure.noSession }
+        _ = try await ensureRunnerReady()
+        KairosLog.info(.device, source: "XCTestRunner", "doubleTap", metadata: [
+            "nx": String(format: "%.3f", nx),
+            "ny": String(format: "%.3f", ny)
+        ])
+        try await runnerClient.doubleTap(nx: nx, ny: ny)
+        lastHIDDispatchedAt = Date()
+        onHIDCommandSent?()
+    }
+
+    func longPress(nx: Double, ny: Double, duration: Double) async throws {
+        guard state.isReady else { throw Failure.noSession }
+        _ = try await ensureRunnerReady()
+        KairosLog.info(.device, source: "XCTestRunner", "longPress", metadata: [
+            "nx": String(format: "%.3f", nx),
+            "ny": String(format: "%.3f", ny),
+            "duration": String(format: "%.2f", duration)
+        ])
+        try await runnerClient.longPress(nx: nx, ny: ny, duration: duration)
+        lastHIDDispatchedAt = Date()
+        onHIDCommandSent?()
+    }
+
+    func drag(fromX: Double, fromY: Double, toX: Double, toY: Double, duration: Double) async throws {
+        guard state.isReady else { throw Failure.noSession }
+        _ = try await ensureRunnerReady()
+        KairosLog.info(.device, source: "XCTestRunner", "drag", metadata: [
+            "from": String(format: "%.3f,%.3f", fromX, fromY),
+            "to": String(format: "%.3f,%.3f", toX, toY),
+            "duration": String(format: "%.2f", duration)
+        ])
+        try await runnerClient.drag(fromX: fromX, fromY: fromY, toX: toX, toY: toY, duration: duration)
+        lastHIDDispatchedAt = Date()
+        onHIDCommandSent?()
+    }
+
+    func typeText(_ text: String) async throws {
+        guard state.isReady else { throw Failure.noSession }
+        _ = try await ensureRunnerReady()
+        KairosLog.info(.device, source: "XCTestRunner", "type", metadata: [
+            "length": "\(text.count)"
+        ])
+        try await runnerClient.type(text: text)
         lastHIDDispatchedAt = Date()
         onHIDCommandSent?()
     }
 
     func pressHome() async throws {
-        guard let session = driver.session else { throw Failure.noSession }
-        KairosLog.info(.device, source: "DeviceHub", "HID pressHome")
-        try await session.command(.buttonTap(.home))
+        guard state.isReady else { throw Failure.noSession }
+        _ = try await ensureRunnerReady()
+        KairosLog.info(.device, source: "XCTestRunner", "home")
+        try await runnerClient.home()
         lastHIDDispatchedAt = Date()
         onHIDCommandSent?()
     }
 
     func pressReturn() async throws {
-        guard let session = driver.session else { throw Failure.noSession }
-        KairosLog.info(.device, source: "DeviceHub", "HID pressReturn")
-        try await session.command(.keyTap(.return, modifiers: []))
+        guard state.isReady else { throw Failure.noSession }
+        _ = try await ensureRunnerReady()
+        KairosLog.info(.device, source: "XCTestRunner", "key(return)")
+        try await runnerClient.key("return")
         lastHIDDispatchedAt = Date()
         onHIDCommandSent?()
     }
 
     func pressKey(_ key: SpecialKey) async throws {
-        guard let session = driver.session else { throw Failure.noSession }
-        let deviceKey: DeviceKey = switch key {
-        case .backspace, .delete: .delete
-        case .escape: .escape
-        case .tab: .tab
-        case .space: .space
-        case .up: .upArrow
-        case .down: .downArrow
-        case .left: .leftArrow
-        case .right: .rightArrow
+        guard state.isReady else { throw Failure.noSession }
+        _ = try await ensureRunnerReady()
+        let keyName: String = switch key {
+        case .backspace: "backspace"
+        case .delete: "delete"
+        case .escape: "escape"
+        case .tab: "tab"
+        case .space: "space"
+        case .up: "up"
+        case .down: "down"
+        case .left: "left"
+        case .right: "right"
         }
-        KairosLog.info(.device, source: "DeviceHub", "HID pressKey(\(key.rawValue))")
-        try await session.command(.keyTap(deviceKey, modifiers: []))
+        KairosLog.info(.device, source: "XCTestRunner", "key(\(keyName))")
+        try await runnerClient.key(keyName)
         lastHIDDispatchedAt = Date()
         onHIDCommandSent?()
     }

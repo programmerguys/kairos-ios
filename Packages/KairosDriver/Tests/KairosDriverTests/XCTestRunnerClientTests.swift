@@ -1,0 +1,227 @@
+import Foundation
+import Testing
+@testable import KairosDriver
+
+@Suite("XCTestRunnerClient & Bootstrapper")
+struct XCTestRunnerClientTests {
+    private actor Recorder {
+        struct Captured: Sendable {
+            let method: String
+            let path: String
+            let body: Data?
+            func json() -> [String: Any]? {
+                body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            }
+        }
+        var requests: [Captured] = []
+        func record(_ req: URLRequest) {
+            requests.append(Captured(
+                method: req.httpMethod ?? "",
+                path: req.url?.path ?? "",
+                body: req.httpBody
+            ))
+        }
+        func all() -> [Captured] { requests }
+    }
+
+    private func makeResponse(url: URL, status: Int = 200) -> HTTPURLResponse {
+        HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+    }
+
+    @Test("health decodes width, height, and orientation")
+    func healthDecodes() async throws {
+        let client = XCTestRunnerClient { req in
+            let body = Data(#"{"ok":true,"width":430,"height":932,"orientation":1}"#.utf8)
+            return (body, makeResponse(url: req.url!))
+        }
+        let health = try await client.health()
+        #expect(health == XCTestRunnerHealth(ok: true, width: 430, height: 932, orientation: 1))
+    }
+
+    @Test("tap, doubleTap, longPress, and drag clamp normalized coordinates")
+    func normalizedCoordinateClamping() async throws {
+        let recorder = Recorder()
+        let client = XCTestRunnerClient { req in
+            await recorder.record(req)
+            return (Data(#"{"ok":true}"#.utf8), makeResponse(url: req.url!))
+        }
+
+        try await client.tap(nx: -0.25, ny: 1.4)
+        try await client.doubleTap(nx: 0.5, ny: 0.75)
+        try await client.longPress(nx: Double.nan, ny: 0.2, duration: 0.9)
+        try await client.drag(fromX: 0.1, fromY: 0.9, toX: 0.1, toY: 0.2, duration: 0.4)
+
+        let captured = await recorder.all()
+        #expect(captured.count == 4)
+
+        #expect(captured[0].path == "/tap")
+        #expect((captured[0].json()?["nx"] as? Double) == 0.0)
+        #expect((captured[0].json()?["ny"] as? Double) == 1.0)
+
+        #expect(captured[1].path == "/doubleTap")
+        #expect((captured[1].json()?["nx"] as? Double) == 0.5)
+        #expect((captured[1].json()?["ny"] as? Double) == 0.75)
+
+        #expect(captured[2].path == "/longPress")
+        #expect((captured[2].json()?["nx"] as? Double) == 0.5)
+        #expect((captured[2].json()?["duration"] as? Double) == 0.9)
+
+        #expect(captured[3].path == "/drag")
+        #expect((captured[3].json()?["fromX"] as? Double) == 0.1)
+        #expect((captured[3].json()?["toY"] as? Double) == 0.2)
+    }
+
+    @Test("type sends native Chinese and Unicode text intact")
+    func chineseUnicodeType() async throws {
+        let recorder = Recorder()
+        let client = XCTestRunnerClient { req in
+            await recorder.record(req)
+            return (Data(#"{"ok":true,"method":"daemon_proxy"}"#.utf8), makeResponse(url: req.url!))
+        }
+
+        let sample = "你好，人马！打开微信给刘海发消息 🎉"
+        try await client.type(text: sample)
+        try await client.key("return")
+        try await client.home()
+
+        let captured = await recorder.all()
+        #expect(captured.count == 3)
+        #expect(captured[0].path == "/type")
+        #expect((captured[0].json()?["text"] as? String) == sample)
+        #expect(captured[1].path == "/key")
+        #expect((captured[1].json()?["key"] as? String) == "return")
+        #expect(captured[2].path == "/home")
+    }
+
+    @Test("bootstrapper returns immediately when runner is already healthy")
+    func bootstrapAlreadyHealthy() async throws {
+        let launchCount = LockedCounter()
+        let states = LockedStates()
+        let client = XCTestRunnerClient { req in
+            let body = Data(#"{"ok":true,"width":1000,"height":1400,"orientation":3}"#.utf8)
+            return (body, makeResponse(url: req.url!))
+        }
+
+        let health = try await XCTestRunnerBootstrapper.ensureReady(
+            client: client,
+            launch: { launchCount.increment(); return 0 },
+            sleep: { _ in },
+            onState: { states.append($0) }
+        )
+
+        #expect(health.width == 1000)
+        #expect(launchCount.value() == 0)
+        #expect(states.all() == [.ready(width: 1000, height: 1400, orientation: 3)])
+    }
+
+    @Test("bootstrapper launches runner and polls until healthy")
+    func bootstrapLaunchesAndPolls() async throws {
+        let healthCalls = LockedCounter()
+        let launchCount = LockedCounter()
+        let states = LockedStates()
+        let client = XCTestRunnerClient { req in
+            let call = healthCalls.increment()
+            if call < 3 {
+                throw URLError(.cannotConnectToHost)
+            }
+            let body = Data(#"{"ok":true,"width":430,"height":932,"orientation":1}"#.utf8)
+            return (body, makeResponse(url: req.url!))
+        }
+
+        let health = try await XCTestRunnerBootstrapper.ensureReady(
+            client: client,
+            launch: { launchCount.increment(); return 0 },
+            pollInterval: .milliseconds(1),
+            maxAttempts: 5,
+            sleep: { _ in },
+            onState: { states.append($0) }
+        )
+
+        #expect(health.ok)
+        #expect(launchCount.value() == 1)
+        #expect(states.all() == [.launching, .ready(width: 430, height: 932, orientation: 1)])
+    }
+
+    @Test("bootstrapper reports notInstalled promptly")
+    func bootstrapNotInstalled() async {
+        let states = LockedStates()
+        let client = XCTestRunnerClient { _ in
+            throw URLError(.cannotConnectToHost)
+        }
+
+        do {
+            _ = try await XCTestRunnerBootstrapper.ensureReady(
+                client: client,
+                launch: { 0 },
+                isNotInstalled: { true },
+                pollInterval: .milliseconds(1),
+                maxAttempts: 10,
+                sleep: { _ in },
+                onState: { states.append($0) }
+            )
+            Issue.record("Expected notInstalled error")
+        } catch let err as XCTestRunnerError {
+            #expect(err == .notInstalled)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+        #expect(states.all() == [.launching, .notInstalled])
+    }
+
+    @Test("bootstrapper reports launchTimedOut when runner never answers")
+    func bootstrapTimeout() async {
+        let states = LockedStates()
+        let client = XCTestRunnerClient { _ in
+            throw URLError(.cannotConnectToHost)
+        }
+
+        do {
+            _ = try await XCTestRunnerBootstrapper.ensureReady(
+                client: client,
+                launch: { 0 },
+                pollInterval: .milliseconds(1),
+                maxAttempts: 3,
+                sleep: { _ in },
+                onState: { states.append($0) }
+            )
+            Issue.record("Expected launchTimedOut error")
+        } catch let err as XCTestRunnerError {
+            #expect(err == .launchTimedOut)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+        #expect(states.all() == [.launching, .failed("启动超时")])
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    @discardableResult
+    func increment() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
+        return count
+    }
+    func value() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+}
+
+private final class LockedStates: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [XCTestRunnerState] = []
+    func append(_ s: XCTestRunnerState) {
+        lock.lock()
+        defer { lock.unlock() }
+        items.append(s)
+    }
+    func all() -> [XCTestRunnerState] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
+    }
+}
