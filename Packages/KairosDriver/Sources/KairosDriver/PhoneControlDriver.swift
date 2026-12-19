@@ -5,6 +5,8 @@ import Foundation
 public enum PhoneControlBackend: String, Codable, Sendable {
     /// Developer-service session over the 10.7.0.1 loopback (CellUse / DeviceHub runtime).
     case developerServices
+    /// Hardware ESP32-S3 USB-HID dongle controlled over BLE GATT ("Kairos-HID") with zero Automation overlay.
+    case bleHIDBridge
     /// Out-of-process bridge (e.g. a paired Mac running an automation host).
     case remoteBridge
     /// In-memory driver for tests, previews and replay.

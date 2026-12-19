@@ -42,7 +42,9 @@ final class DriverPhoneControl: PhoneControl {
 
     func observe(includeImage: Bool) async throws -> Observation {
         guard let driver = driverProvider() else { throw Failure.noDriver }
-        guard driver.state.isReady else { throw PhoneControlError.notReady }
+        if !(driver is BLEHIDBridgeDriver) {
+            guard driver.state.isReady else { throw PhoneControlError.notReady }
+        }
         let capture = try await driver.capture(runID: UUID())
         let frame = capture.frame
         var jpeg: Data?
@@ -65,6 +67,10 @@ final class DriverPhoneControl: PhoneControl {
     func perform(_ action: Action, decidedFrom observation: Observation) async throws {
         guard let driver = driverProvider() else { throw Failure.noDriver }
         let decidedOn = PhoneScreenSize(width: Int(observation.width), height: Int(observation.height))
+        if let bleHID = driver as? BLEHIDBridgeDriver {
+            try await performViaBLEHID(action, on: observation, bleHID: bleHID, decidedOn: decidedOn)
+            return
+        }
         if let xctest = driver as? PhoneXCTestActions {
             try await performViaXCTest(action, on: observation, xctest: xctest, driver: driver, decidedOn: decidedOn)
             return
@@ -112,6 +118,79 @@ final class DriverPhoneControl: PhoneControl {
             feedback.began(at: Date())
             onTouch?()
         }
+    }
+
+    private func performViaBLEHID(
+        _ action: Action,
+        on observation: Observation,
+        bleHID: BLEHIDBridgeDriver,
+        decidedOn: PhoneScreenSize
+    ) async throws {
+        let w = max(observation.width, 1), h = max(observation.height, 1)
+        func clamp(_ v: Double) -> Double { min(max(v, 0), 0.999) }
+        func ensureGeometry() throws {
+            if let current = bleHID.currentScreenSize, current != decidedOn {
+                throw PhoneControlError.geometryChanged
+            }
+        }
+
+        switch action {
+        case .tapPoint(let x, let y):
+            try ensureGeometry()
+            _ = try await bleHID.tap(nx: clamp(x / w), ny: clamp(y / h))
+        case .doubleTapPoint(let x, let y):
+            try ensureGeometry()
+            _ = try await bleHID.doubleTap(nx: clamp(x / w), ny: clamp(y / h))
+        case .longPressPoint(let x, let y, let duration):
+            try ensureGeometry()
+            _ = try await bleHID.longPress(nx: clamp(x / w), ny: clamp(y / h), duration: min(3.0, max(0.3, duration)))
+        case .drag(let fromX, let fromY, let toX, let toY, let duration):
+            try ensureGeometry()
+            let fx = clamp(fromX / w), fy = clamp(fromY / h)
+            var tx = clamp(toX / w), ty = clamp(toY / h)
+            if fx == tx && fy == ty { tx = clamp(fx + 0.005) }
+            _ = try await bleHID.drag(fromX: fx, fromY: fy, toX: tx, toY: ty, duration: min(1.5, max(0.15, duration)))
+        case .swipe(let direction):
+            try ensureGeometry()
+            let (dx, dy): (Double, Double) = switch direction {
+            case .up: (0, -0.3)
+            case .down: (0, 0.3)
+            case .left: (-0.3, 0)
+            case .right: (0.3, 0)
+            }
+            _ = try await bleHID.drag(fromX: 0.5, fromY: 0.5, toX: 0.5 + dx, toY: 0.5 + dy, duration: 0.35)
+        case .tap(let index):
+            try ensureGeometry()
+            guard let element = observation.element(index) else { throw Failure.unsupported("元素 #\(index)") }
+            _ = try await bleHID.tap(nx: clamp(element.centerX / w), ny: clamp(element.centerY / h))
+        case .type(let text):
+            try ensureGeometry()
+            _ = try await bleHID.typeText(text)
+        case .enter:
+            _ = try await bleHID.pressKey("return")
+        case .key(let special):
+            _ = try await bleHID.pressKey(special.rawValue)
+        case .home:
+            _ = try await bleHID.home()
+        case .open(let app):
+            _ = try await bleHID.home()
+            try await Task.sleep(for: .milliseconds(450))
+            _ = try await bleHID.drag(fromX: 0.5, fromY: 0.30, toX: 0.5, toY: 0.77, duration: 0.35)
+            try await Task.sleep(for: .milliseconds(450))
+            let trimmed = app.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                _ = try await bleHID.typeText(trimmed)
+                try await Task.sleep(for: .milliseconds(350))
+                _ = try await bleHID.pressKey("return")
+            }
+        case .wait(let seconds):
+            try await Task.sleep(for: .seconds(max(0, seconds)))
+            return
+        case .confirm, .say, .done:
+            return
+        }
+        feedback.began(at: Date())
+        onTouch?()
     }
 
     private func performViaXCTest(

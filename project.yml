@@ -10,8 +10,8 @@ settings:
   base:
     DEVELOPMENT_TEAM: 79G6523CV6          # CyberPoet LLC (public team id, not a secret)
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "0.2.4"
-    CURRENT_PROJECT_VERSION: "19"
+    MARKETING_VERSION: "0.2.5"
+    CURRENT_PROJECT_VERSION: "20"
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -164,7 +164,8 @@ targets:
         NSMicrophoneUsageDescription: Kairos 需要听到你说的话，才能替你操作手机。
         NSSpeechRecognitionUsageDescription: Kairos 在本机把你说的话转成文字，交给你选择的大脑理解。
         NSPhotoLibraryAddUsageDescription: 开启自动录屏后，Kairos 把操作过程的录屏存入你的相册。
-        UIBackgroundModes: [audio]
+        NSBluetoothAlwaysUsageDescription: Kairos 通过低功耗蓝牙连接 ESP32-S3 硬件桥接器（Kairos-HID），实现零黑屏真机触控与键盘输入。
+        UIBackgroundModes: [audio, bluetooth-central]
         LSApplicationQueriesSchemes: [shadowrocket]
         KairosTunnelBundleID: io.haipro.kairos.tunnel
     settings:

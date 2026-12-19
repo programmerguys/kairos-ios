@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import KairosBrain
+import KairosDriver
 import SwiftUI
 
 // MARK: - Session & Orb State
@@ -285,6 +286,37 @@ public enum KairosChatGPTAccountState: Equatable, Sendable {
     }
 }
 
+/// Active phone touch/keyboard control engine.
+public enum KairosControlEngine: String, CaseIterable, Identifiable, Codable, Sendable {
+    case xctestRunner
+    case esp32HardwareBridge
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .xctestRunner: return "XCTest Runner"
+        case .esp32HardwareBridge: return "ESP32-S3 硬件桥"
+        }
+    }
+
+    public var badge: String {
+        switch self {
+        case .xctestRunner: return "纯软件"
+        case .esp32HardwareBridge: return "零黑屏"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .xctestRunner:
+            return "机内 UI Testing Runner 直接触控与原生中文输入（默认，无需外接硬件）"
+        case .esp32HardwareBridge:
+            return "通过蓝牙驱动插在手机上的 ESP32-S3 原生 USB-HID 鼠键，彻底告别自动化黑屏"
+        }
+    }
+}
+
 /// Developer-service link to this iPhone (DeviceHub over the 10.7.0.1 route).
 public struct KairosPhoneLinkStatus: Equatable, Sendable {
     public enum Stage: Equatable, Sendable {
@@ -390,6 +422,15 @@ public protocol KairosViewModelProtocol: ObservableObject {
     var isTestingRunnerHome: Bool { get }
     var runnerHomeTestResult: String? { get }
 
+    // Control engine & ESP32-S3 BLE-HID hardware bridge
+    var controlEngine: KairosControlEngine { get }
+    var bleHIDState: BLEHIDConnectionState { get }
+    var bleHIDOuterSensitivity: Double { get }
+    var bleHIDInnerSensitivity: Double { get }
+    var bleHIDActiveDisplayMode: BLEHIDDisplayMode { get }
+    var isTestingBLEHIDHome: Bool { get }
+    var bleHIDHomeTestResult: String? { get }
+
     // Real-time diagnostic logs (HaiPro OS style console)
     var diagnosticLogs: [KairosLogEntry] { get }
     var diagnosticErrorCount: Int { get }
@@ -422,6 +463,14 @@ public protocol KairosViewModelProtocol: ObservableObject {
     func disconnectPhone()
     func retryRunnerLaunch()
     func testRunnerHome()
+    func setControlEngine(_ engine: KairosControlEngine)
+    func scanAndConnectBLEHID()
+    func disconnectBLEHID()
+    func rehomeBLEHID()
+    func testBLEHIDHome()
+    func setBLEHIDOuterSensitivity(_ scale: Double)
+    func setBLEHIDInnerSensitivity(_ scale: Double)
+    func resetBLEHIDCalibration()
     func copyDiagnosticLogs(_ entries: [KairosLogEntry]?)
     func exportDiagnosticLogsFile(_ entries: [KairosLogEntry]?) -> URL?
     func clearDiagnosticLogs()
@@ -474,6 +523,13 @@ public final class MockKairosViewModel: KairosViewModelProtocol {
     @Published public var phoneLink = KairosPhoneLinkStatus(stage: .ready, detail: "iPhone · 开发者服务已就绪")
     @Published public var isTestingRunnerHome = false
     @Published public var runnerHomeTestResult: String? = nil
+    @Published public var controlEngine: KairosControlEngine = .xctestRunner
+    @Published public var bleHIDState: BLEHIDConnectionState = .idle
+    @Published public var bleHIDOuterSensitivity: Double = 1.0
+    @Published public var bleHIDInnerSensitivity: Double = 1.0
+    @Published public var bleHIDActiveDisplayMode: BLEHIDDisplayMode = .foldedOuter
+    @Published public var isTestingBLEHIDHome = false
+    @Published public var bleHIDHomeTestResult: String? = nil
     @Published public var diagnosticLogs: [KairosLogEntry] = [
         KairosLogEntry(category: .device, level: .info, source: "DeviceHub", message: "开发者服务已就绪", metadata: ["resolution": "1206x2622"]),
         KairosLogEntry(category: .webrtc, level: .info, source: "SkydiveWebRTC", message: "DataChannel 0 state -> open", metadata: ["iceState": "connected"]),
@@ -711,6 +767,34 @@ public final class MockKairosViewModel: KairosViewModelProtocol {
     public func retryRunnerLaunch() {}
     public func testRunnerHome() {
         runnerHomeTestResult = "已回桌面（springboard_activate · 120ms）"
+    }
+    public func setControlEngine(_ engine: KairosControlEngine) {
+        controlEngine = engine
+        showTransientHint("控制引擎：\(engine.title)")
+    }
+    public func scanAndConnectBLEHID() {
+        bleHIDState = .ready(peripheralName: BLEHIDConstants.deviceName, board: "seeed_xiao_esp32s3", firmwareVersion: "0.2.5")
+        showTransientHint("Kairos-HID 已连接")
+    }
+    public func disconnectBLEHID() {
+        bleHIDState = .idle
+    }
+    public func rehomeBLEHID() {
+        showTransientHint("已归零至 (0, 0)")
+    }
+    public func testBLEHIDHome() {
+        bleHIDHomeTestResult = "成功（Cmd+H · 48ms）"
+    }
+    public func setBLEHIDOuterSensitivity(_ scale: Double) {
+        bleHIDOuterSensitivity = BLEHIDCalibrationProfile.clampScale(scale)
+    }
+    public func setBLEHIDInnerSensitivity(_ scale: Double) {
+        bleHIDInnerSensitivity = BLEHIDCalibrationProfile.clampScale(scale)
+    }
+    public func resetBLEHIDCalibration() {
+        bleHIDOuterSensitivity = 1.0
+        bleHIDInnerSensitivity = 1.0
+        showTransientHint("已恢复默认灵敏度")
     }
 
     public func copyDiagnosticLogs(_ entries: [KairosLogEntry]? = nil) {

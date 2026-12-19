@@ -6,6 +6,7 @@ xcuserdata/
 DerivedData/
 .tmp-verify/
 .tmp-ota/
+.pio/
 Scripts/ota.local.env
 *.p8
 *.p12

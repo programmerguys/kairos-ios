@@ -59,6 +59,13 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     @Published private(set) var phoneLink: KairosPhoneLinkStatus = .idle
     @Published private(set) var isTestingRunnerHome = false
     @Published private(set) var runnerHomeTestResult: String?
+    @Published private(set) var controlEngine: KairosControlEngine = .xctestRunner
+    @Published private(set) var bleHIDState: BLEHIDConnectionState = .idle
+    @Published private(set) var bleHIDOuterSensitivity: Double = 1.0
+    @Published private(set) var bleHIDInnerSensitivity: Double = 1.0
+    @Published private(set) var bleHIDActiveDisplayMode: BLEHIDDisplayMode = .foldedOuter
+    @Published private(set) var isTestingBLEHIDHome = false
+    @Published private(set) var bleHIDHomeTestResult: String?
     @Published private(set) var diagnosticLogs: [KairosLogEntry] = []
 
     var diagnosticErrorCount: Int {
@@ -84,6 +91,8 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     private let account = ChatGPTAccount()
     private var loginTask: Task<Void, Never>?
     private var deviceHub: DeviceHubPhoneConnection?
+    private let bleHIDDriver = BLEHIDBridgeDriver()
+    private var bleCalibrationSyncTask: Task<Void, Never>?
     private weak var skydiveTransport: SkydiveWebRTCTransport?
     private var screenPump: Task<Void, Never>?
 
@@ -146,6 +155,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         loopback = KairosLoopbackManager(tunnel: tunnel)
         tts = KairosTTSRouter(mode: .nativeRealtimeAudio, secretProvider: secrets)
         restoreSettings()
+        wireBLEHIDDriver()
         refreshKeySlots()
         account.onChange = { [weak self] in self?.refreshAccount() }
         refreshAccount()
@@ -198,6 +208,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         KairosLog.info(.loop, source: "Coordinator", "App will terminate: releasing audio, PiP, Live Activity & tunnel")
         sessionActive = false
         deviceHub?.stopRunnerSession()
+        Task { await bleHIDDriver.disconnect() }
         pip.stopSynchronouslyForTermination()
         listener.stop()
         skydiveTransport?.teardownSynchronously()
@@ -614,6 +625,147 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         }
     }
 
+    // MARK: Control Engine & ESP32-S3 BLE-HID Hardware Bridge
+
+    private func wireBLEHIDDriver() {
+        bleHIDDriver.captureProvider = { [weak self] runID in
+            guard let hub = self?.deviceHub else {
+                throw BLEHIDDriverError.screenCaptureUnavailable
+            }
+            return try await hub.capture(runID: runID)
+        }
+        bleHIDDriver.screenSizeProvider = { [weak self] in
+            self?.deviceHub?.currentScreenSize
+        }
+        bleHIDDriver.onBridgeStateChange = { [weak self] state in
+            guard let self else { return }
+            self.bleHIDState = state
+            KairosLog.info(.device, source: "BLEHID", "State -> \(state.summary)")
+        }
+        bleHIDDriver.onCommandCompleted = { [weak self] reply in
+            guard let self else { return }
+            self.bleHIDActiveDisplayMode = self.bleHIDDriver.activeDisplayMode
+            KairosLog.debug(.device, source: "BLEHID", "cmd=\(reply.cmd ?? "-") ok=\(reply.ok)", metadata: [
+                "elapsedMs": reply.elapsedMs.map(String.init) ?? "-",
+                "board": reply.board ?? "-",
+                "fw": reply.fw ?? "-"
+            ])
+        }
+        syncBLEHIDCalibrationModel()
+        if controlEngine == .esp32HardwareBridge {
+            phoneDriver = bleHIDDriver
+        }
+    }
+
+    private func syncBLEHIDCalibrationModel() {
+        var outer = BLEHIDCalibrationProfile.defaultOuter
+        outer.scaleX = bleHIDOuterSensitivity
+        outer.scaleY = bleHIDOuterSensitivity
+        var inner = BLEHIDCalibrationProfile.defaultInner
+        inner.scaleX = bleHIDInnerSensitivity
+        inner.scaleY = bleHIDInnerSensitivity
+        bleHIDDriver.calibration = BLEHIDDualScreenCalibration(outer: outer, inner: inner)
+    }
+
+    private func scheduleBLEHIDCalibrationPush() {
+        bleCalibrationSyncTask?.cancel()
+        guard bleHIDState.isReady else { return }
+        bleCalibrationSyncTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, let self, self.bleHIDState.isReady else { return }
+            _ = try? await self.bleHIDDriver.pushCalibration(forceRehome: false)
+        }
+    }
+
+    func setControlEngine(_ engine: KairosControlEngine) {
+        guard engine != controlEngine else { return }
+        controlEngine = engine
+        defaults.set(engine.rawValue, forKey: Keys.controlEngine)
+        KairosLog.info(.device, source: "Coordinator", "Control engine switched -> \(engine.rawValue)")
+
+        switch engine {
+        case .xctestRunner:
+            Task { await bleHIDDriver.disconnect() }
+            phoneDriver = deviceHub
+            hint("控制引擎：XCTest Runner（纯软件）")
+        case .esp32HardwareBridge:
+            // Immediately exit Automation Mode when moving to zero-black-screen hardware bridge.
+            deviceHub?.stopRunnerSession()
+            phoneDriver = bleHIDDriver
+            bleHIDHomeTestResult = nil
+            bleHIDDriver.scanAndConnect()
+            hint("控制引擎：ESP32-S3 硬件桥（零黑屏）")
+        }
+    }
+
+    func scanAndConnectBLEHID() {
+        bleHIDHomeTestResult = nil
+        KairosLog.info(.device, source: "BLEHID", "User triggered manual scan & reconnect for Kairos-HID")
+        bleHIDDriver.scanAndConnect()
+    }
+
+    func disconnectBLEHID() {
+        KairosLog.info(.device, source: "BLEHID", "User manually disconnected Kairos-HID")
+        Task { await bleHIDDriver.disconnect() }
+    }
+
+    func rehomeBLEHID() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let reply = try await self.bleHIDDriver.rehome()
+                let ms = reply.elapsedMs.map { "\($0)ms" } ?? ""
+                self.hint(ms.isEmpty ? "已归零至 (0, 0)" : "已归零至 (0, 0)（\(ms)）")
+            } catch {
+                self.hint("归零失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func testBLEHIDHome() {
+        guard !isTestingBLEHIDHome else { return }
+        isTestingBLEHIDHome = true
+        bleHIDHomeTestResult = "正在发送 Cmd+H…"
+        KairosLog.info(.device, source: "BLEHID", "User tapped one-tap Hardware Bridge Home test")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isTestingBLEHIDHome = false }
+            do {
+                let reply = try await self.bleHIDDriver.home()
+                let msText = reply.elapsedMs.map { "\($0)ms" } ?? ""
+                let boardText = reply.board.map { " · \($0)" } ?? ""
+                let detail = ["Cmd+H", msText].filter { !$0.isEmpty }.joined(separator: " ") + boardText
+                self.bleHIDHomeTestResult = "成功（\(detail)）"
+            } catch {
+                self.bleHIDHomeTestResult = "失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func setBLEHIDOuterSensitivity(_ scale: Double) {
+        bleHIDOuterSensitivity = BLEHIDCalibrationProfile.clampScale(scale)
+        defaults.set(bleHIDOuterSensitivity, forKey: Keys.bleHIDOuterScale)
+        syncBLEHIDCalibrationModel()
+        scheduleBLEHIDCalibrationPush()
+    }
+
+    func setBLEHIDInnerSensitivity(_ scale: Double) {
+        bleHIDInnerSensitivity = BLEHIDCalibrationProfile.clampScale(scale)
+        defaults.set(bleHIDInnerSensitivity, forKey: Keys.bleHIDInnerScale)
+        syncBLEHIDCalibrationModel()
+        scheduleBLEHIDCalibrationPush()
+    }
+
+    func resetBLEHIDCalibration() {
+        bleHIDOuterSensitivity = BLEHIDCalibrationProfile.defaultOuter.scaleX
+        bleHIDInnerSensitivity = BLEHIDCalibrationProfile.defaultInner.scaleX
+        defaults.set(bleHIDOuterSensitivity, forKey: Keys.bleHIDOuterScale)
+        defaults.set(bleHIDInnerSensitivity, forKey: Keys.bleHIDInnerScale)
+        syncBLEHIDCalibrationModel()
+        scheduleBLEHIDCalibrationPush()
+        hint("已恢复外屏 / 内屏默认灵敏度 (1.00x)")
+    }
+
     private var isPhoneLinkConnectedOrBusy: Bool {
         switch phoneLink.stage {
         case .ready, .connecting, .pairing, .pairingRequired, .stopping, .unavailable:
@@ -686,7 +838,11 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             hub.onRunnerStateChange = { [weak self] runnerState in self?.apply(runnerState: runnerState) }
             hub.onHIDCommandSent = { [weak self] in self?.schedulePostHIDAudioRecovery() }
             deviceHub = hub
-            if phoneDriver == nil { phoneDriver = hub }
+            if controlEngine == .esp32HardwareBridge {
+                phoneDriver = bleHIDDriver
+            } else if phoneDriver == nil {
+                phoneDriver = hub
+            }
             return hub
         } catch {
             let ns = error as NSError
@@ -888,7 +1044,15 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         ])
         await applyTTSMode()
         await prepareLoopback()
-        deviceHub?.prewarmRunnerForSession()
+        switch controlEngine {
+        case .xctestRunner:
+            deviceHub?.prewarmRunnerForSession()
+        case .esp32HardwareBridge:
+            phoneDriver = bleHIDDriver
+            if !bleHIDState.isReady && !bleHIDState.isBusy {
+                bleHIDDriver.scanAndConnect()
+            }
+        }
         if loop == nil { buildLoop() }
         if usesExternalWebRTCMic {
             // Mutually exclusive with SFSpeechRecognizer: WebRTC owns the mic in ChatGPT Skydive mode.
@@ -1549,6 +1713,9 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         static let buffering = "kairos.fishBuffering"
         static let record = "kairos.autoRecord"
         static let pipAnnotation = "kairos.pipAnnotation"
+        static let controlEngine = "kairos.controlEngine"
+        static let bleHIDOuterScale = "kairos.bleHID.outerScale"
+        static let bleHIDInnerScale = "kairos.bleHID.innerScale"
         static let localEndpoint = "kairos.localQwen.endpoint"
         static func todayCost(_ day: String) -> String { "kairos.cost.\(day)" }
     }
@@ -1569,6 +1736,15 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         isAutoScreenRecordingEnabled = defaults.bool(forKey: Keys.record)
         isPiPAnnotationEnabled = defaults.object(forKey: Keys.pipAnnotation) == nil ? true : defaults.bool(forKey: Keys.pipAnnotation)
         pip.setEnabled(isPiPAnnotationEnabled)
+        if let raw = defaults.string(forKey: Keys.controlEngine), let engine = KairosControlEngine(rawValue: raw) {
+            controlEngine = engine
+        }
+        if defaults.object(forKey: Keys.bleHIDOuterScale) != nil {
+            bleHIDOuterSensitivity = BLEHIDCalibrationProfile.clampScale(defaults.double(forKey: Keys.bleHIDOuterScale))
+        }
+        if defaults.object(forKey: Keys.bleHIDInnerScale) != nil {
+            bleHIDInnerSensitivity = BLEHIDCalibrationProfile.clampScale(defaults.double(forKey: Keys.bleHIDInnerScale))
+        }
         todayTotalCostUSD = defaults.double(forKey: Keys.todayCost(Self.dayStamp()))
     }
 

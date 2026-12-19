@@ -25,6 +25,7 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
     @State private var expandAPIKeys = false
     @State private var expandChatGPT = false
     @State private var expandPhone = false
+    @State private var expandBLECalibration = false
     @State private var expandLogs = false
     @State private var isFullLogConsolePresented = false
     @State private var copiedDeviceCode = false
@@ -287,14 +288,24 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
 
     private var phoneLinkCard: some View {
         let link = viewModel.phoneLink
+        let headerSummary: String = switch viewModel.controlEngine {
+        case .xctestRunner:
+            link.summary
+        case .esp32HardwareBridge:
+            viewModel.bleHIDState.isReady ? "硬件桥已就绪" : "ESP32-S3 · \(link.summary)"
+        }
         return collapsiblePaperGroup(
             title: "这台 iPhone",
-            summary: link.summary,
+            summary: headerSummary,
             systemImage: "iphone.gen3",
             glyph: .iPhone,
             isExpanded: $expandPhone
         ) {
             VStack(alignment: .leading, spacing: 12) {
+                controlEngineSection
+
+                Divider().overlay(KairosTheme.hairlineStroke)
+
                 HStack(alignment: .top, spacing: 8) {
                     if link.stage == .connecting || (link.stage == .pairing && link.pairingCode == nil) {
                         ProgressView()
@@ -307,7 +318,9 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if let runnerSummary = link.runnerStatusSummary, !runnerSummary.isEmpty {
+                if viewModel.controlEngine == .xctestRunner,
+                   let runnerSummary = link.runnerStatusSummary,
+                   !runnerSummary.isEmpty {
                     let isRunnerReady = runnerSummary.contains("就绪")
                     let isRunnerError = runnerSummary.contains("未安装") || runnerSummary.contains("异常")
                     HStack(spacing: 6) {
@@ -436,6 +449,284 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
                     shadowrocketQuickGuide
                 }
             }
+        }
+    }
+
+    // MARK: - Control Engine Switcher & ESP32-S3 Hardware Bridge Panel
+
+    private var controlEngineSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("控制引擎")
+                    .font(KairosTypography.microBadge)
+                    .foregroundStyle(KairosTheme.textTertiary)
+                Spacer()
+                Text(viewModel.controlEngine.badge)
+                    .font(KairosTypography.microBadge)
+                    .foregroundStyle(
+                        viewModel.controlEngine == .esp32HardwareBridge
+                            ? KairosTheme.statusGreenStrong
+                            : KairosTheme.textSecondary
+                    )
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(
+                        viewModel.controlEngine == .esp32HardwareBridge
+                            ? KairosTheme.statusGreenSurface
+                            : KairosTheme.subtleFill,
+                        in: Capsule()
+                    )
+            }
+
+            HStack(spacing: 8) {
+                ForEach(KairosControlEngine.allCases) { engine in
+                    controlEngineChip(engine)
+                }
+            }
+
+            Text(viewModel.controlEngine.subtitle)
+                .font(KairosTypography.microBadge)
+                .foregroundStyle(KairosTheme.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if viewModel.controlEngine == .esp32HardwareBridge {
+                bleHIDBridgePanel
+            }
+        }
+    }
+
+    private func controlEngineChip(_ engine: KairosControlEngine) -> some View {
+        let selected = viewModel.controlEngine == engine
+        return Button {
+            withAnimation(KairosMotion.tactile) {
+                viewModel.setControlEngine(engine)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Image(systemName: engine == .xctestRunner ? "cpu" : "cable.connector.horizontal")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(selected ? KairosTheme.ink : KairosTheme.textSecondary)
+                    Text(engine.badge)
+                        .font(KairosTypography.microBadge)
+                        .foregroundStyle(
+                            engine == .esp32HardwareBridge && selected
+                                ? KairosTheme.statusGreenStrong
+                                : KairosTheme.textTertiary
+                        )
+                    Spacer(minLength: 0)
+                }
+                Text(engine.title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(selected ? KairosTheme.textPrimary : KairosTheme.textSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .background(
+                selected ? KairosTheme.surface : KairosTheme.subtleFill,
+                in: RoundedRectangle(cornerRadius: KairosTheme.metricCornerRadius, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: KairosTheme.metricCornerRadius, style: .continuous)
+                    .strokeBorder(
+                        selected ? KairosTheme.ink : KairosTheme.hairlineStroke,
+                        lineWidth: selected ? 1.2 : KairosTheme.strokeWidth
+                    )
+            )
+        }
+        .buttonStyle(KairosTactileButtonStyle())
+        .accessibilityLabel("控制引擎：\(engine.title)（\(engine.badge)）")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var bleHIDBridgePanel: some View {
+        let state = viewModel.bleHIDState
+        let dotColor: Color = {
+            if state.isReady { return KairosTheme.statusGreenStrong }
+            if state.isBusy { return KairosTheme.accentOrange }
+            switch state {
+            case .bluetoothUnavailable, .failed: return KairosTheme.statusError
+            default: return KairosTheme.textTertiary
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            // Connection status pill + scan/reconnect
+            HStack(spacing: 6) {
+                if state.isBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 7, height: 7)
+                }
+                Text(state.summary)
+                    .font(KairosTypography.microBadge)
+                    .foregroundStyle(KairosTheme.textPrimary)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                Button(state.isReady ? "重连" : "扫描重连") {
+                    viewModel.scanAndConnectBLEHID()
+                }
+                .font(KairosTypography.microBadge)
+                .foregroundStyle(KairosTheme.onInk)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(KairosTheme.ink, in: Capsule())
+                .buttonStyle(KairosTactileButtonStyle())
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(KairosTheme.subtleFill, in: RoundedRectangle(cornerRadius: KairosTheme.metricCornerRadius, style: .continuous))
+
+            // One-tap Return Home test + Rehome + Disconnect
+            HStack(spacing: 8) {
+                Button {
+                    viewModel.testBLEHIDHome()
+                } label: {
+                    HStack(spacing: 5) {
+                        if viewModel.isTestingBLEHIDHome {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(KairosTheme.onInk)
+                        } else {
+                            Image(systemName: "house.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        Text(viewModel.isTestingBLEHIDHome ? "测试中…" : "一键测回桌面")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(KairosTheme.onInk)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(KairosTheme.ink, in: Capsule())
+                }
+                .buttonStyle(KairosTactileButtonStyle())
+                .disabled(viewModel.isTestingBLEHIDHome || !state.isReady)
+                .opacity(state.isReady ? 1.0 : 0.45)
+
+                Button("归零 (0,0)") {
+                    viewModel.rehomeBLEHID()
+                }
+                .font(KairosTypography.microBadge)
+                .foregroundStyle(KairosTheme.ink)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(KairosTheme.controlFill, in: Capsule())
+                .disabled(!state.isReady)
+                .opacity(state.isReady ? 1.0 : 0.45)
+
+                Spacer(minLength: 0)
+
+                if state.isReady || state.isBusy {
+                    Button("断开") {
+                        viewModel.disconnectBLEHID()
+                    }
+                    .font(KairosTypography.microBadge)
+                    .foregroundStyle(KairosTheme.statusError)
+                }
+            }
+
+            if let result = viewModel.bleHIDHomeTestResult, !result.isEmpty {
+                let isFailure = result.hasPrefix("失败")
+                Text(result)
+                    .font(KairosTypography.microBadge)
+                    .foregroundStyle(isFailure ? KairosTheme.statusError : KairosTheme.statusGreenStrong)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            // Dual-screen sensitivity calibration (folded outer vs unfolded inner)
+            DisclosureGroup(isExpanded: $expandBLECalibration) {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("外屏灵敏度（折叠）")
+                                .font(KairosTypography.microBadge)
+                                .foregroundStyle(KairosTheme.textPrimary)
+                            if viewModel.bleHIDActiveDisplayMode == .foldedOuter {
+                                Text("当前")
+                                    .font(KairosTypography.microBadge)
+                                    .foregroundStyle(KairosTheme.statusGreenStrong)
+                            }
+                            Spacer()
+                            Text(String(format: "%.2fx", viewModel.bleHIDOuterSensitivity))
+                                .font(KairosTypography.metricMono)
+                                .foregroundStyle(KairosTheme.accentOrange)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { viewModel.bleHIDOuterSensitivity },
+                                set: { viewModel.setBLEHIDOuterSensitivity($0) }
+                            ),
+                            in: 0.50...2.00,
+                            step: 0.05
+                        )
+                        .tint(KairosTheme.ink)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("展开内屏灵敏度（Duo）")
+                                .font(KairosTypography.microBadge)
+                                .foregroundStyle(KairosTheme.textPrimary)
+                            if viewModel.bleHIDActiveDisplayMode == .unfoldedInner {
+                                Text("当前")
+                                    .font(KairosTypography.microBadge)
+                                    .foregroundStyle(KairosTheme.statusGreenStrong)
+                            }
+                            Spacer()
+                            Text(String(format: "%.2fx", viewModel.bleHIDInnerSensitivity))
+                                .font(KairosTypography.metricMono)
+                                .foregroundStyle(KairosTheme.accentOrange)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { viewModel.bleHIDInnerSensitivity },
+                                set: { viewModel.setBLEHIDInnerSensitivity($0) }
+                            ),
+                            in: 0.50...2.00,
+                            step: 0.05
+                        )
+                        .tint(KairosTheme.ink)
+                    }
+
+                    HStack {
+                        Text("线性步进 maxStep=12 · 15ms，切换内外屏自动归零")
+                            .font(KairosTypography.microBadge)
+                            .foregroundStyle(KairosTheme.textTertiary)
+                        Spacer()
+                        Button("恢复默认") {
+                            viewModel.resetBLEHIDCalibration()
+                        }
+                        .font(KairosTypography.microBadge)
+                        .foregroundStyle(KairosTheme.ink)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(KairosTheme.controlFill, in: Capsule())
+                    }
+                }
+                .padding(.top, 8)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(KairosTheme.textSecondary)
+                    Text("外屏 / 内屏灵敏度微调")
+                        .font(KairosTypography.microBadge)
+                        .foregroundStyle(KairosTheme.textPrimary)
+                    Spacer()
+                    Text(String(format: "外 %.2fx · 内 %.2fx", viewModel.bleHIDOuterSensitivity, viewModel.bleHIDInnerSensitivity))
+                        .font(KairosTypography.metricMono)
+                        .foregroundStyle(KairosTheme.textTertiary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(KairosTheme.subtleFill, in: RoundedRectangle(cornerRadius: KairosTheme.metricCornerRadius, style: .continuous))
         }
     }
 

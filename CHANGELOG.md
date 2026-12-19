@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.5] - 2026-12-20
+
+### Added
+- **ESP32-S3 Native USB-HID + BLE Hardware Bridge Firmware (`Firmware/KairosHIDBridge/` + `Scripts/flash-esp32-s3.sh`)**:
+  - Added PlatformIO firmware targeting both `seeed_xiao_esp32s3` (recommended, GPIO21 LED) and `esp32s3_supermini` with native USB-OTG HID enabled (`ARDUINO_USB_MODE=0`, `ARDUINO_USB_CDC_ON_BOOT=0`) exposing composite `USBHIDMouse` + `USBHIDKeyboard` to iPhone.
+  - Implemented BLE GATT server (`Kairos-HID`, Service `8A4F0001-...`, Command `8A4F0002-...`, Status Notify `8A4F0003-...`) with decoupled command queue, LED status heartbeat, and automatic re-advertising on disconnect.
+  - Implemented full hardware instruction set (`ping`, `home` (`Cmd+H`), `tap`, `doubleTap`, `longPress`, `drag`, `scroll`, `typeAscii`, `paste` (`Cmd+V`), `key(name,mods)`, `rehome`, `setCalibration`) and iOS AssistiveTouch relative-coordinate anti-drift linear-zone stepping (`maxStep=12`, `stepDelayMs=15`) with automatic `(0,0)` corner homing on connect, screen geometry changes, or move-count/idle thresholds.
+  - Added one-click flash script `Scripts/flash-esp32-s3.sh` (auto serial port detection, `--board xiao|supermini`, `--build-only`) and `Firmware/KairosHIDBridge/README.md` with parts list, flashing instructions, and 3-step iPhone AssistiveTouch setup.
+- **Kairos iOS `BLEHIDBridgeDriver` & Control Engine Switcher (`KairosDriver` + `KairosApp`)**:
+  - Added `BLEHIDProtocol.swift` (1:1 UUIDs, JSON line codec, MTU chunking, iPhone Duo folded outer / unfolded inner dual-screen calibration profiles, linear-zone step planner, ASCII vs Chinese/Unicode text routing) and `BLEHIDBridgeDriver.swift` (`CoreBluetooth` `CBCentralManager` scan/connect/background-restore/auto-reconnect implementing `PhoneControlDriver`).
+  - Added `NSBluetoothAlwaysUsageDescription` and `bluetooth-central` in `UIBackgroundModes` (`project.yml`) so BLE control stays connected while Kairos operates other apps in the background.
+  - Added「控制引擎切换：XCTest Runner（纯软件）/ ESP32-S3 硬件桥（零黑屏）」in `KairosDrawerSheet` and `KairosAppCoordinator` (defaulting to `XCTest Runner` for zero regression), with live `Kairos-HID` connection status, manual scan/reconnect, `(0,0)` rehome, outer/inner screen sensitivity sliders, and one-tap「一键测回桌面」(`Cmd+H`) verification.
+  - Added unit tests in `BLEHIDBridgeTests.swift` covering wire codec roundtrips, dual-screen Duo calibration, linear-zone anti-drift stepping, ASCII/Unicode routing, and `BLEHIDBridgeDriver` end-to-end flows.
+
 ## [0.2.4] - 2026-12-20
 
 ### Fixed
