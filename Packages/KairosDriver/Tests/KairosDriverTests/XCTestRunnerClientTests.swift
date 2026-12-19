@@ -168,6 +168,34 @@ struct XCTestRunnerClientTests {
         #expect(states.all() == [.launching, .notInstalled])
     }
 
+    @Test("bootstrapper fails immediately with specific reason instead of waiting for timeout")
+    func bootstrapImmediateFailureReason() async {
+        let states = LockedStates()
+        let sleepCalls = LockedCounter()
+        let client = XCTestRunnerClient { _ in
+            throw URLError(.cannotConnectToHost)
+        }
+
+        do {
+            _ = try await XCTestRunnerBootstrapper.ensureReady(
+                client: client,
+                launch: { 0 },
+                failureReason: { "开发者证书未受信任" },
+                pollInterval: .milliseconds(1),
+                maxAttempts: 20,
+                sleep: { _ in sleepCalls.increment() },
+                onState: { states.append($0) }
+            )
+            Issue.record("Expected launchFailure error")
+        } catch let err as XCTestRunnerError {
+            #expect(err == .launchFailure("开发者证书未受信任"))
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+        #expect(sleepCalls.value() == 0)
+        #expect(states.all() == [.launching, .failed("开发者证书未受信任")])
+    }
+
     @Test("bootstrapper reports launchTimedOut when runner never answers")
     func bootstrapTimeout() async {
         let states = LockedStates()

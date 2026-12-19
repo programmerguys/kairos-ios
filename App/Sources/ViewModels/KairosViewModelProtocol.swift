@@ -418,6 +418,7 @@ public protocol KairosViewModelProtocol: ObservableObject {
     func pairPhone()
     func connectPhone()
     func disconnectPhone()
+    func retryRunnerLaunch()
     func copyDiagnosticLogs(_ entries: [KairosLogEntry]?)
     func exportDiagnosticLogsFile(_ entries: [KairosLogEntry]?) -> URL?
     func clearDiagnosticLogs()
@@ -702,6 +703,7 @@ public final class MockKairosViewModel: KairosViewModelProtocol {
     }
 
     public func disconnectPhone() { phoneLink = .idle }
+    public func retryRunnerLaunch() {}
 
     public func copyDiagnosticLogs(_ entries: [KairosLogEntry]? = nil) {
         let text = (entries ?? diagnosticLogs).map(\.formattedLine).joined(separator: "\n")

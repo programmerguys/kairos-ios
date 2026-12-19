@@ -308,14 +308,25 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
                 }
 
                 if let runnerSummary = link.runnerStatusSummary, !runnerSummary.isEmpty {
+                    let isRunnerReady = runnerSummary.contains("就绪")
+                    let isRunnerError = runnerSummary.contains("未安装") || runnerSummary.contains("异常")
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(runnerSummary.contains("就绪") ? KairosTheme.statusGreenStrong : (runnerSummary.contains("未安装") || runnerSummary.contains("异常") ? KairosTheme.statusError : KairosTheme.accentOrange))
+                            .fill(isRunnerReady ? KairosTheme.statusGreenStrong : (isRunnerError ? KairosTheme.statusError : KairosTheme.accentOrange))
                             .frame(width: 7, height: 7)
                         Text(runnerSummary)
                             .font(KairosTypography.microBadge)
                             .foregroundStyle(KairosTheme.textPrimary)
+                            .lineLimit(2)
                         Spacer()
+                        if isRunnerError {
+                            Button("重试") { viewModel.retryRunnerLaunch() }
+                                .font(KairosTypography.microBadge)
+                                .foregroundStyle(KairosTheme.ink)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(KairosTheme.controlFill, in: Capsule())
+                        }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)

@@ -23,21 +23,142 @@ def patch(path, changes):
         s = s.replace(before, after)
     p.write_text(s)
 
-# 1. CoreDevice service version for iOS 27
+# 1. CoreDevice service version for iOS 27 + iOS 27 listapps required keys
 patch('Vendor/idevice/idevice/src/services/core_device/mod.rs', [
     ('const CORE_SERVICE_VERSION: &str = "443.18";', 'const CORE_SERVICE_VERSION: &str = "651.32";'),
 ])
 
-# 2. Enable dvt + xctest features for on-device testmanagerd / XCUITestService runner launch
+patch('Vendor/idevice/idevice/src/services/core_device/app_service.rs', [
+    ('''#[derive(Deserialize, Clone, Debug)]
+pub struct AppListEntry {
+    #[serde(rename = "isRemovable")]
+    pub is_removable: bool,
+    pub name: String,
+    #[serde(rename = "isFirstParty")]
+    pub is_first_party: bool,
+    pub path: String,
+    #[serde(rename = "bundleIdentifier")]
+    pub bundle_identifier: String,
+    #[serde(rename = "isDeveloperApp")]
+    pub is_developer_app: bool,
+    #[serde(rename = "bundleVersion")]
+    pub bundle_version: Option<String>,
+    #[serde(rename = "isInternal")]
+    pub is_internal: bool,
+    #[serde(rename = "isHidden")]
+    pub is_hidden: bool,
+    #[serde(rename = "isAppClip")]
+    pub is_app_clip: bool,
+    pub version: Option<String>,
+}''',
+     '''#[derive(Deserialize, Clone, Debug)]
+pub struct AppListEntry {
+    #[serde(rename = "isRemovable", default)]
+    pub is_removable: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "isFirstParty", default)]
+    pub is_first_party: bool,
+    pub path: String,
+    #[serde(rename = "bundleIdentifier")]
+    pub bundle_identifier: String,
+    #[serde(rename = "isDeveloperApp", default)]
+    pub is_developer_app: bool,
+    #[serde(rename = "bundleVersion")]
+    pub bundle_version: Option<String>,
+    #[serde(rename = "isInternal", default)]
+    pub is_internal: bool,
+    #[serde(rename = "isHidden", default)]
+    pub is_hidden: bool,
+    #[serde(rename = "isAppClip", default)]
+    pub is_app_clip: bool,
+    pub version: Option<String>,
+}'''),
+    ('''        let options = crate::plist!(dict {
+            "includeAppClips": app_clips,
+            "includeRemovableApps": removable_apps,
+            "includeHiddenApps": hidden_apps,
+            "includeInternalApps": internal_apps,
+            "includeDefaultApps": default_apps,
+        });''',
+     '''        let options = crate::plist!(dict {
+            "includeAppClips": app_clips,
+            "includeRemovableApps": removable_apps,
+            "includeHiddenApps": hidden_apps,
+            "includeInternalApps": internal_apps,
+            "includeDefaultApps": default_apps,
+            "requireContainerAccess": false,
+            "includeAppGroupIdentifiers": false,
+            "includeContainerPaths": false,
+        });'''),
+    ('''        match plist::from_value(&res) {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                warn!("Failed to deserialize ns keyed archive: {e:?}");
+                Err(IdeviceError::UnexpectedResponse(
+                    "failed to deserialize icon NSKeyedArchive".into(),
+                ))
+            }
+        }
+    }
+}''',
+     '''        match plist::from_value(&res) {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                warn!("Failed to deserialize ns keyed archive: {e:?}");
+                Err(IdeviceError::UnexpectedResponse(
+                    "failed to deserialize icon NSKeyedArchive".into(),
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod kairos_ios27_app_service_tests {
+    use super::*;
+
+    #[test]
+    fn app_list_entry_deserializes_ios27_fields() {
+        let val = crate::plist!({
+            "bundleIdentifier": "io.haipro.kairos.runner.xctrunner",
+            "name": "KairosRunner-Runner",
+            "path": "/private/var/containers/Bundle/Application/UUID/KairosRunner-Runner.app/",
+            "isRemovable": true,
+            "isDeveloperApp": true,
+            "isContainerAccessible": true,
+            "bundleVersion": "1",
+            "version": "1.0"
+        });
+        let entry: AppListEntry = plist::from_value(&val).expect("iOS 27 AppListEntry must deserialize");
+        assert_eq!(entry.bundle_identifier, "io.haipro.kairos.runner.xctrunner");
+        assert!(entry.is_developer_app);
+        assert!(!entry.is_first_party);
+        assert!(!entry.is_hidden);
+    }
+}'''),
+])
+
+# 2. Enable dvt + xctest + application_listing features for on-device testmanagerd / XCUITestService runner launch
 patch('Rust/DeviceHubFFI/Cargo.toml', [
     ('features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "mobile_image_mounter"]',
-     'features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "mobile_image_mounter", "dvt", "xctest"]'),
+     'features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "mobile_image_mounter", "dvt", "xctest", "application_listing"]'),
 ])
 
 # 3. idevice dvt/xctest:
 #    - Always set product_module_name = config_name (not hardcoded "WebDriverAgentRunner")
-#    - Add public run_over_rsd(...) reusing an already-open AdapterHandle + RsdHandshake
+#    - Trim trailing '/' from runner_app_path and fix iOS 17+/27 DYLD_FRAMEWORK_PATH & DYLD_INSERT_LIBRARIES
+#    - Add public run_over_rsd(...) reusing an already-open AdapterHandle + RsdHandshake with stage diagnostics
 patch('Vendor/idevice/idevice/src/services/dvt/xctest/mod.rs', [
+    ('''        let test_bundle_url = format!(
+            "file://{}/PlugIns/{}.xctest",
+            self.runner_app_path, config_name
+        );''',
+     '''        let trimmed_app_path = self.runner_app_path.trim_end_matches('/');
+        let test_bundle_url = format!(
+            "file://{}/PlugIns/{}.xctest",
+            trimmed_app_path, config_name
+        );'''),
     ('''        // productModuleName: config_name when a target app is set, else default WDA name
         let product_module_name = if self.target_bundle_id.is_some() {
             config_name.to_owned()
@@ -46,6 +167,109 @@ patch('Vendor/idevice/idevice/src/services/dvt/xctest/mod.rs', [
         };''',
      '''        // Always use the actual runner module name (e.g. KairosRunner)
         let product_module_name = config_name.to_owned();'''),
+    ('''    // Base environment
+    let mut env = crate::plist!(dict {
+        "CA_ASSERT_MAIN_THREAD_TRANSACTIONS": "0",
+        "CA_DEBUG_TRANSACTIONS": "0",
+        "DYLD_FRAMEWORK_PATH": format!("{}/Frameworks:", runner_app_path),
+        "DYLD_LIBRARY_PATH": format!("{}/Frameworks", runner_app_path),
+        "MTC_CRASH_ON_REPORT": "1",
+        "NSUnbufferedIO": "YES",
+        "SQLITE_ENABLE_THREAD_ASSERTIONS": "1",
+        "WDA_PRODUCT_BUNDLE_IDENTIFIER": "",
+        "XCTestBundlePath": format!("{}/PlugIns/{}.xctest", runner_app_path, target_name),
+        "XCTestConfigurationFilePath": format!("{}{}", runner_app_container, xctest_config_path),
+        "XCODE_DBG_XPC_EXCLUSIONS": "com.apple.dt.xctestSymbolicator",
+        "XCTestSessionIdentifier": session_upper.clone(),
+    });
+
+    // iOS >= 11
+    if ios_major_version >= 11 {
+        let ios11_env = crate::plist!(dict {
+            "DYLD_INSERT_LIBRARIES": "/Developer/usr/lib/libMainThreadChecker.dylib",
+            "OS_ACTIVITY_DT_MODE": "YES",
+        });
+        for (key, value) in ios11_env {
+            env.insert(key, value);
+        }
+    }
+
+    // iOS >= 17 — extend DYLD paths and clear config path (sent via capabilities)
+    if ios_major_version >= 17 {
+        let existing_fw = env
+            .get("DYLD_FRAMEWORK_PATH")
+            .and_then(|v| v.as_string())
+            .unwrap_or("")
+            .to_owned();
+        let existing_lib = env
+            .get("DYLD_LIBRARY_PATH")
+            .and_then(|v| v.as_string())
+            .unwrap_or("")
+            .to_owned();
+        // Prepend '$' so dyld expands the existing path value at launch time,
+        // matching Python: f"${app_env['DYLD_FRAMEWORK_PATH']}/System/..."
+        let ios17_env = crate::plist!(dict {
+            "DYLD_FRAMEWORK_PATH": format!(
+                "${}/System/Developer/Library/Frameworks:",
+                existing_fw
+            ),
+            "DYLD_LIBRARY_PATH": format!("${}:/System/Developer/usr/lib", existing_lib),
+            // Config path is sent as return value of _XCT_testRunnerReadyWithCapabilities_
+            "XCTestConfigurationFilePath": "",
+            "XCTestManagerVariant": "DDI",
+        });''',
+     '''    let runner_app_path = runner_app_path.trim_end_matches('/');
+    let runner_app_container = runner_app_container.trim_end_matches('/');
+
+    // Base environment
+    let mut env = crate::plist!(dict {
+        "CA_ASSERT_MAIN_THREAD_TRANSACTIONS": "0",
+        "CA_DEBUG_TRANSACTIONS": "0",
+        "DYLD_FRAMEWORK_PATH": format!("{}/Frameworks", runner_app_path),
+        "DYLD_LIBRARY_PATH": format!("{}/Frameworks", runner_app_path),
+        "MTC_CRASH_ON_REPORT": "0",
+        "NSUnbufferedIO": "YES",
+        "SQLITE_ENABLE_THREAD_ASSERTIONS": "1",
+        "WDA_PRODUCT_BUNDLE_IDENTIFIER": "",
+        "XCTestBundlePath": format!("{}/PlugIns/{}.xctest", runner_app_path, target_name),
+        "XCTestConfigurationFilePath": format!("{}{}", runner_app_container, xctest_config_path),
+        "XCODE_DBG_XPC_EXCLUSIONS": "com.apple.dt.xctestSymbolicator",
+        "XCTestSessionIdentifier": session_upper.clone(),
+    });
+
+    // iOS 11..16 (on iOS 17+, /Developer/usr/lib/libMainThreadChecker.dylib no longer exists)
+    if ios_major_version >= 11 {
+        env.insert("OS_ACTIVITY_DT_MODE".into(), Value::String("YES".into()));
+        if ios_major_version < 17 {
+            env.insert(
+                "DYLD_INSERT_LIBRARIES".into(),
+                Value::String("/Developer/usr/lib/libMainThreadChecker.dylib".into()),
+            );
+        }
+    }
+
+    // iOS >= 17 — extend DYLD paths cleanly (no literal '$' prefix) and clear config path (sent via capabilities)
+    if ios_major_version >= 17 {
+        let existing_fw = env
+            .get("DYLD_FRAMEWORK_PATH")
+            .and_then(|v| v.as_string())
+            .unwrap_or("")
+            .to_owned();
+        let existing_lib = env
+            .get("DYLD_LIBRARY_PATH")
+            .and_then(|v| v.as_string())
+            .unwrap_or("")
+            .to_owned();
+        let ios17_env = crate::plist!(dict {
+            "DYLD_FRAMEWORK_PATH": format!(
+                "{}:/System/Developer/Library/Frameworks:/System/Developer/Library/PrivateFrameworks",
+                existing_fw
+            ),
+            "DYLD_LIBRARY_PATH": format!("{}:/System/Developer/usr/lib", existing_lib),
+            // Config path is sent as return value of _XCT_testRunnerReadyWithCapabilities_
+            "XCTestConfigurationFilePath": "",
+            "XCTestManagerVariant": "DDI",
+        });'''),
     ('''impl XCUITestService {
     /// Creates a new `XCUITestService` backed by the given provider.
     pub fn new(provider: Arc<dyn IdeviceProvider>) -> Self {
@@ -53,13 +277,14 @@ patch('Vendor/idevice/idevice/src/services/dvt/xctest/mod.rs', [
     }''',
      '''/// Runs an XCTest bundle directly over an already-established RSD tunnel (`AdapterHandle` + `RsdHandshake`),
 /// enabling on-device self-launch without `lockdownd` or `usbmuxd`.
-pub async fn run_over_rsd<L: XCUITestListener>(
+pub async fn run_over_rsd<L: XCUITestListener, F: Fn(&str) + Send>(
     adapter: &mut crate::tcp::handle::AdapterHandle,
     handshake: &RsdHandshake,
     ios_major_version: u8,
     cfg: TestConfig,
     listener: &mut L,
     timeout: Option<std::time::Duration>,
+    on_stage: F,
 ) -> Result<(), IdeviceError> {
     let session_id = uuid::Uuid::new_v4();
     let xctest_path = format!(
@@ -67,6 +292,22 @@ pub async fn run_over_rsd<L: XCUITestListener>(
         session_id.to_string().to_uppercase()
     );
     let xctest_config = cfg.build_xctest_configuration(session_id, ios_major_version)?;
+
+    let tm_service = if handshake.services.contains_key(TESTMANAGERD_RSD_SERVICE) {
+        TESTMANAGERD_RSD_SERVICE
+    } else if handshake
+        .services
+        .contains_key("com.apple.dt.testmanagerd.remote.automation")
+    {
+        "com.apple.dt.testmanagerd.remote.automation"
+    } else {
+        TESTMANAGERD_RSD_SERVICE
+    };
+
+    on_stage(&format!(
+        "rsd_connect dvt+testmanagerd svc={tm_service} bundle_url={}",
+        xctest_config.test_bundle_url
+    ));
 
     let mut dvt = rsd_connect(
         adapter,
@@ -76,23 +317,10 @@ pub async fn run_over_rsd<L: XCUITestListener>(
         true,
     )
     .await?;
-    let mut ctrl = rsd_connect(
-        adapter,
-        handshake,
-        TESTMANAGERD_RSD_SERVICE,
-        "testmanagerd-ctrl",
-        false,
-    )
-    .await?;
-    let mut main = rsd_connect(
-        adapter,
-        handshake,
-        TESTMANAGERD_RSD_SERVICE,
-        "testmanagerd-main",
-        false,
-    )
-    .await?;
+    let mut ctrl = rsd_connect(adapter, handshake, tm_service, "testmanagerd-ctrl", false).await?;
+    let mut main = rsd_connect(adapter, handshake, tm_service, "testmanagerd-main", false).await?;
 
+    on_stage("open_proxies");
     let mut ctrl_proxy = TestManagerProxy::open(&mut ctrl, ios_major_version).await?;
     let mut main_proxy = TestManagerProxy::open(&mut main, ios_major_version).await?;
     let mut process_control = XCTestProcessControlChannel::open(&mut dvt).await?;
@@ -100,6 +328,7 @@ pub async fn run_over_rsd<L: XCUITestListener>(
     let config_name = cfg.config_name().to_owned();
     initialize_testmanager_sessions(&mut ctrl_proxy, &mut main_proxy, &xctest_config).await?;
     register_early_driver_channel_handler(&mut main, &xctest_config).await;
+    on_stage("init_daemon_sessions");
     initialize_testmanager_daemon_sessions(
         &mut ctrl_proxy,
         &mut main_proxy,
@@ -120,7 +349,8 @@ pub async fn run_over_rsd<L: XCUITestListener>(
         cfg.runner_args.as_deref(),
     );
 
-    let _pid = launch_and_authorize_test_runner(
+    on_stage("launch_and_authorize");
+    let pid = launch_and_authorize_test_runner(
         &mut ctrl_proxy,
         &mut process_control,
         ios_major_version,
@@ -131,8 +361,10 @@ pub async fn run_over_rsd<L: XCUITestListener>(
     )
     .await?;
 
+    on_stage(&format!("authorized pid={pid} waiting_driver_channel"));
     let driver_channel = start_test_plan_session(&mut main, &mut main_proxy).await?;
 
+    on_stage(&format!("test_plan_started pid={pid}"));
     run_dispatch_loop_until_done_or_disconnect(
         &mut main,
         driver_channel,
@@ -150,6 +382,73 @@ impl XCUITestService {
     pub fn new(provider: Arc<dyn IdeviceProvider>) -> Self {
         Self { provider }
     }'''),
+    ('''    pub async fn run_until_wda_ready_with_bridge(
+        &self,
+        cfg: TestConfig,
+        readiness_timeout: std::time::Duration,
+    ) -> Result<WdaBridgedRunHandle, IdeviceError> {
+        let runner = self.run_until_wda_ready(cfg, readiness_timeout).await?;
+        let bridge = WdaBridge::start_with_ports(self.provider.clone(), runner.ports()).await?;
+        Ok(WdaBridgedRunHandle { runner, bridge })
+    }
+}''',
+     '''    pub async fn run_until_wda_ready_with_bridge(
+        &self,
+        cfg: TestConfig,
+        readiness_timeout: std::time::Duration,
+    ) -> Result<WdaBridgedRunHandle, IdeviceError> {
+        let runner = self.run_until_wda_ready(cfg, readiness_timeout).await?;
+        let bridge = WdaBridge::start_with_ports(self.provider.clone(), runner.ports()).await?;
+        Ok(WdaBridgedRunHandle { runner, bridge })
+    }
+}
+
+#[cfg(test)]
+mod kairos_xctest_ios27_tests {
+    use super::*;
+
+    #[test]
+    fn xctest_config_and_launch_env_ios27_clean() {
+        let cfg = TestConfig {
+            runner_bundle_id: "io.haipro.kairos.runner.xctrunner".into(),
+            runner_app_path: "/private/var/containers/Bundle/Application/UUID/KairosRunner-Runner.app/".into(),
+            runner_app_container: String::new(),
+            runner_bundle_executable: "KairosRunner-Runner".into(),
+            target_bundle_id: None,
+            target_app_path: None,
+            target_app_env: None,
+            target_app_args: None,
+            tests_to_run: None,
+            tests_to_skip: None,
+            runner_env: None,
+            runner_args: None,
+        };
+        let sid = uuid::Uuid::new_v4();
+        let xcfg = cfg.build_xctest_configuration(sid, 27).expect("xctest config");
+        assert_eq!(xcfg.product_module_name, "KairosRunner");
+        assert_eq!(
+            xcfg.test_bundle_url,
+            "file:///private/var/containers/Bundle/Application/UUID/KairosRunner-Runner.app/PlugIns/KairosRunner.xctest"
+        );
+        let (_, env, _) = build_launch_env(
+            27,
+            &sid,
+            &cfg.runner_app_path,
+            &cfg.runner_app_container,
+            cfg.config_name(),
+            "/tmp/test.xctestconfiguration",
+            None,
+            None,
+        );
+        let fw = env.get("DYLD_FRAMEWORK_PATH").and_then(|v| v.as_string()).unwrap();
+        assert!(!fw.starts_with('$'), "DYLD_FRAMEWORK_PATH must not have literal '$' prefix: {fw}");
+        assert!(fw.contains("/System/Developer/Library/Frameworks"));
+        assert!(env.get("DYLD_INSERT_LIBRARIES").is_none());
+        assert_eq!(env.get("MTC_CRASH_ON_REPORT").and_then(|v| v.as_string()), Some("0"));
+        assert_eq!(env.get("XCTestManagerVariant").and_then(|v| v.as_string()), Some("DDI"));
+        assert_eq!(env.get("XCTestConfigurationFilePath").and_then(|v| v.as_string()), Some(""));
+    }
+}'''),
 ])
 
 # 4. PairableHost: pre-generate 6-digit PIN before M2
@@ -196,6 +495,7 @@ patch('Rust/DeviceHubFFI/src/lib.rs', [
     c_string_pointer(IDEVICE_REVISION)
 }
 
+/// C callback invoked by DeviceHubFFI to forward diagnostic log lines to Swift.
 pub type DhDiagnosticCallback = extern "C" fn(level: u8, message: *const c_char);
 
 static DIAGNOSTIC_CALLBACK: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
@@ -234,6 +534,7 @@ impl Drop for XctestRunnerChannelGuard {
     }
 }
 
+/// Starts the on-device `dvt/xctest` UI Testing runner (`KairosRunner`) over the active RSD tunnel.
 #[unsafe(no_mangle)]
 pub extern "C" fn dh_start_xctest_runner(
     runner_bundle_id: *const c_char,
@@ -269,6 +570,7 @@ pub extern "C" fn dh_start_xctest_runner(
     -1
 }
 
+/// Stops any running `dvt/xctest` UI Testing runner task associated with the active session.
 #[unsafe(no_mangle)]
 pub extern "C" fn dh_stop_xctest_runner() -> i32 {
     if let Ok(guard) = XCTEST_TX.lock() {
@@ -287,11 +589,13 @@ pub extern "C" fn dh_pointer_move(_x_u16: u16, _y_u16: u16) -> i32 {
     -1
 }
 
+/// No-op stub retained for ABI compatibility with virtual HID pointer highlight callers.
 #[unsafe(no_mangle)]
 pub extern "C" fn dh_pointer_highlight(_x_u16: u16, _y_u16: u16, _w_u16: u16, _h_u16: u16) -> i32 {
     -1
 }
 
+/// Registers or clears the C diagnostic callback receiving Rust DeviceHubFFI log messages.
 #[unsafe(no_mangle)]
 pub extern "C" fn dh_set_diagnostic_callback(callback: Option<DhDiagnosticCallback>) {
     let ptr = match callback {
@@ -538,7 +842,8 @@ impl idevice::services::dvt::xctest::listener::XCUITestListener for DiagnosticXc
     async fn log_message(&mut self, message: &str) -> Result<(), IdeviceError> {
         let trimmed = message.trim();
         if !trimmed.is_empty() {
-            crate::emit_diagnostic(0, &format!("xctest_runner.log {trimmed}"));
+            let level = if trimmed.starts_with("[stage]") { 1 } else { 0 };
+            crate::emit_diagnostic(level, &format!("xctest_runner.log {trimmed}"));
         }
         Ok(())
     }
@@ -566,9 +871,73 @@ fn ios_major_version_from_handshake(handshake: &RsdHandshake) -> u8 {
         .unwrap_or(27)
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedRunnerApp {
+    bundle_id: String,
+    app_path: String,
+    container_path: String,
+    executable_name: String,
+}
+
+async fn resolve_runner_via_dvt_listing(
+    mut adapter: tcp::handle::AdapterHandle,
+    handshake: RsdHandshake,
+    runner_bundle_id: String,
+    alt_with_suffix: String,
+    default_executable: String,
+) -> Result<Option<ResolvedRunnerApp>, IdeviceError> {
+    let Some(dvt_port) = handshake
+        .services
+        .get("com.apple.instruments.dtservicehub")
+        .map(|s| s.port)
+    else {
+        return Err(IdeviceError::ServiceNotFound);
+    };
+    let dvt_stream = adapter.connect(dvt_port).await?;
+    let mut dvt = idevice::dvt::remote_server::RemoteServerClient::new(dvt_stream);
+    let _ = dvt.read_message(0).await;
+    let mut listing = idevice::dvt::application_listing::ApplicationListingClient::new(&mut dvt).await?;
+    let apps = listing.installed_applications().await?;
+    for dict in apps {
+        let Some(bid) = dict.get("CFBundleIdentifier").and_then(|v| v.as_string()) else {
+            continue;
+        };
+        if bid == runner_bundle_id || bid == alt_with_suffix {
+            let Some(raw_path) = dict
+                .get("BundlePath")
+                .or_else(|| dict.get("Path"))
+                .and_then(|v| v.as_string())
+            else {
+                continue;
+            };
+            let container = dict
+                .get("Container")
+                .or_else(|| dict.get("ContainerPath"))
+                .and_then(|v| v.as_string())
+                .unwrap_or("")
+                .trim_end_matches('/')
+                .to_owned();
+            let executable = dict
+                .get("ExecutableName")
+                .or_else(|| dict.get("CFBundleExecutable"))
+                .and_then(|v| v.as_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&default_executable)
+                .to_owned();
+            return Ok(Some(ResolvedRunnerApp {
+                bundle_id: bid.to_owned(),
+                app_path: raw_path.trim_end_matches('/').to_owned(),
+                container_path: container,
+                executable_name: executable,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 async fn run_xctest_runner_session(
     mut adapter: tcp::handle::AdapterHandle,
-    mut handshake: RsdHandshake,
+    handshake: RsdHandshake,
     runner_bundle_id: String,
     test_bundle_name: String,
     port: u16,
@@ -579,50 +948,116 @@ async fn run_xctest_runner_session(
             "xctest_runner=starting bundle_id={runner_bundle_id} test_bundle={test_bundle_name} port={port}"
         ),
     );
-    let Some(app_svc_port) = handshake
-        .services
-        .get("com.apple.coredevice.appservice")
-        .map(|s| s.port)
-    else {
-        crate::emit_diagnostic(3, "xctest_runner=appservice_not_in_rsd");
-        return;
-    };
-    let app_stream = match adapter.connect(app_svc_port).await {
-        Ok(stream) => stream,
-        Err(err) => {
-            crate::emit_diagnostic(3, &format!("xctest_runner=appservice_connect_failed err={err:?}"));
-            return;
-        }
-    };
-    let mut app_service = match idevice::core_device::AppServiceClient::new(app_stream).await {
-        Ok(client) => client,
-        Err(err) => {
-            crate::emit_diagnostic(3, &format!("xctest_runner=appservice_init_failed err={err:?}"));
-            return;
-        }
-    };
-    let apps = match app_service.list_apps(false, true, true, false, false).await {
-        Ok(list) => list,
-        Err(err) => {
-            crate::emit_diagnostic(3, &format!("xctest_runner=list_apps_failed err={err:?}"));
-            return;
-        }
-    };
     let alt_with_suffix = if runner_bundle_id.ends_with(".xctrunner") {
-        runner_bundle_id.strip_suffix(".xctrunner").unwrap_or(&runner_bundle_id).to_owned()
+        runner_bundle_id
+            .strip_suffix(".xctrunner")
+            .unwrap_or(&runner_bundle_id)
+            .to_owned()
     } else {
         format!("{runner_bundle_id}.xctrunner")
     };
-    let Some(entry) = apps.iter().find(|a| {
-        a.bundle_identifier == runner_bundle_id || a.bundle_identifier == alt_with_suffix
-    }) else {
-        crate::emit_diagnostic(
-            3,
-            &format!(
-                "xctest_runner=not_installed bundle_id={runner_bundle_id} alt={alt_with_suffix} installed_count={}",
-                apps.len()
-            ),
-        );
+    let default_executable = format!("{test_bundle_name}-Runner");
+
+    let mut resolved: Option<ResolvedRunnerApp> = None;
+    let mut app_service_err: Option<String> = None;
+
+    if let Some(app_svc_port) = handshake
+        .services
+        .get("com.apple.coredevice.appservice")
+        .map(|s| s.port)
+    {
+        match adapter.connect(app_svc_port).await {
+            Ok(app_stream) => match idevice::core_device::AppServiceClient::new(app_stream).await {
+                Ok(mut app_service) => match app_service.list_apps(false, true, true, false, false).await {
+                    Ok(apps) => {
+                        if let Some(entry) = apps.iter().find(|a| {
+                            a.bundle_identifier == runner_bundle_id
+                                || a.bundle_identifier == alt_with_suffix
+                        }) {
+                            let clean_path = entry
+                                .path
+                                .strip_prefix("file://")
+                                .unwrap_or(&entry.path)
+                                .trim_end_matches('/')
+                                .to_owned();
+                            resolved = Some(ResolvedRunnerApp {
+                                bundle_id: entry.bundle_identifier.clone(),
+                                app_path: clean_path,
+                                container_path: String::new(),
+                                executable_name: default_executable.clone(),
+                            });
+                        } else {
+                            crate::emit_diagnostic(
+                                2,
+                                &format!(
+                                    "xctest_runner=appservice_miss bundle_id={runner_bundle_id} alt={alt_with_suffix} installed_count={}",
+                                    apps.len()
+                                ),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:?}");
+                        crate::emit_diagnostic(3, &format!("xctest_runner=list_apps_failed err={msg}"));
+                        app_service_err = Some(msg);
+                    }
+                },
+                Err(err) => {
+                    let msg = format!("{err:?}");
+                    crate::emit_diagnostic(3, &format!("xctest_runner=appservice_init_failed err={msg}"));
+                    app_service_err = Some(msg);
+                }
+            },
+            Err(err) => {
+                let msg = format!("{err:?}");
+                crate::emit_diagnostic(3, &format!("xctest_runner=appservice_connect_failed err={msg}"));
+                app_service_err = Some(msg);
+            }
+        }
+    } else {
+        crate::emit_diagnostic(2, "xctest_runner=appservice_not_in_rsd");
+    }
+
+    if resolved.is_none() {
+        crate::emit_diagnostic(1, "xctest_runner=trying_dvt_app_listing_fallback");
+        match resolve_runner_via_dvt_listing(
+            adapter.clone(),
+            handshake.clone(),
+            runner_bundle_id.clone(),
+            alt_with_suffix.clone(),
+            default_executable.clone(),
+        )
+        .await
+        {
+            Ok(Some(app)) => {
+                crate::emit_diagnostic(
+                    1,
+                    &format!("xctest_runner=dvt_listing_resolved bundle_id={} path={}", app.bundle_id, app.app_path),
+                );
+                resolved = Some(app);
+            }
+            Ok(None) => {
+                if let Some(err) = app_service_err {
+                    crate::emit_diagnostic(3, &format!("xctest_runner=failed reason=list_apps_failed:{err}"));
+                } else {
+                    crate::emit_diagnostic(
+                        3,
+                        &format!("xctest_runner=not_installed bundle_id={runner_bundle_id} alt={alt_with_suffix}"),
+                    );
+                }
+                return;
+            }
+            Err(dvt_err) => {
+                crate::emit_diagnostic(3, &format!("xctest_runner=dvt_listing_failed err={dvt_err:?}"));
+                let reason = app_service_err.unwrap_or_else(|| format!("{dvt_err:?}"));
+                crate::emit_diagnostic(3, &format!("xctest_runner=failed reason=app_lookup_failed:{reason}"));
+                return;
+            }
+        }
+    }
+
+    let Some(entry) = resolved else {
+        crate::emit_diagnostic(3, &format!("xctest_runner=not_installed bundle_id={runner_bundle_id}"));
         return;
     };
 
@@ -630,10 +1065,10 @@ async fn run_xctest_runner_session(
     let mut env = plist::Dictionary::new();
     env.insert("KAIROS_RUNNER_PORT".into(), plist::Value::String(port.to_string()));
     let cfg = idevice::services::dvt::xctest::TestConfig {
-        runner_bundle_id: entry.bundle_identifier.clone(),
-        runner_app_path: entry.path.clone(),
-        runner_app_container: String::new(),
-        runner_bundle_executable: format!("{test_bundle_name}-Runner"),
+        runner_bundle_id: entry.bundle_id,
+        runner_app_path: entry.app_path,
+        runner_app_container: entry.container_path,
+        runner_bundle_executable: entry.executable_name,
         target_bundle_id: None,
         target_app_path: None,
         target_app_env: None,
@@ -659,6 +1094,7 @@ async fn run_xctest_runner_session(
         cfg,
         &mut listener,
         None,
+        |stage| crate::emit_diagnostic(1, &format!("xctest_runner.stage {stage}")),
     )
     .await
     {

@@ -578,6 +578,12 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         Task { await hub.disconnect() }
     }
 
+    func retryRunnerLaunch() {
+        guard let hub = deviceHub else { return }
+        KairosLog.info(.device, source: "Coordinator", "User requested XCTest Runner relaunch")
+        hub.retryRunnerLaunch()
+    }
+
     private var isPhoneLinkConnectedOrBusy: Bool {
         switch phoneLink.stage {
         case .ready, .connecting, .pairing, .pairingRequired, .stopping, .unavailable:
@@ -690,23 +696,30 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
 
     private func apply(runnerState: XCTestRunnerState) {
         guard phoneLink.stage == .ready else { return }
-        let detail: String = switch runnerState {
+        let detail: String
+        let diag: String?
+        switch runnerState {
         case .ready:
-            "开发者服务与 XCTest Runner 已就绪：支持双屏触控、拖拽与原生中文输入"
+            detail = "开发者服务与 XCTest Runner 已就绪：支持双屏触控、拖拽与原生中文输入"
+            diag = nil
         case .launching:
-            "开发者服务已连接 · 正在拉起机内 KairosRunner…"
+            detail = "开发者服务已连接 · 正在拉起机内 KairosRunner…"
+            diag = nil
         case .notInstalled:
-            "开发者服务已连接，但未检测到 KairosRunner：请安装 KairosRunner 包以启用触控"
+            detail = "开发者服务已连接，但未检测到 KairosRunner：请安装 KairosRunner 包以启用触控"
+            diag = deviceHub?.lastRunnerErrorDetail
         case .failed(let reason):
-            "开发者服务已连接，XCTest Runner 异常：\(reason)"
+            detail = "开发者服务已连接，XCTest Runner 异常：\(reason)"
+            diag = deviceHub?.lastRunnerErrorDetail ?? reason
         case .idle:
-            "开发者服务已就绪：Kairos 可以截屏并操控这台 iPhone"
+            detail = "开发者服务已就绪：Kairos 可以截屏并操控这台 iPhone"
+            diag = nil
         }
         phoneLink = KairosPhoneLinkStatus(
             stage: .ready,
             detail: detail,
             pairingCode: phoneLink.pairingCode,
-            diagnosticDetail: phoneLink.diagnosticDetail,
+            diagnosticDetail: diag,
             runnerStatusSummary: runnerState.summary
         )
     }

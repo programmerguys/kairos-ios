@@ -59,14 +59,78 @@ private func dh_pointer_move(_ x: UInt16, _ y: UInt16) -> Int32
 private func dh_pointer_highlight(_ x: UInt16, _ y: UInt16, _ w: UInt16, _ h: UInt16) -> Int32
 
 private enum DeviceHubFFIDiagnosticsBridge {
-    private static let notInstalledLock = OSAllocatedUnfairLock(initialState: false)
-
-    static var sawRunnerNotInstalled: Bool {
-        notInstalledLock.withLock { $0 }
+    private struct RunnerDiagnosticsState {
+        var sawNotInstalled = false
+        var failureSummary: String?
+        var failureDetail: String?
     }
 
-    static func resetRunnerNotInstalledFlag() {
-        notInstalledLock.withLock { $0 = false }
+    private static let runnerStateLock = OSAllocatedUnfairLock(initialState: RunnerDiagnosticsState())
+
+    static var sawRunnerNotInstalled: Bool {
+        runnerStateLock.withLock { $0.sawNotInstalled }
+    }
+
+    static var lastRunnerFailureSummary: String? {
+        runnerStateLock.withLock { $0.failureSummary }
+    }
+
+    static var lastRunnerFailureDetail: String? {
+        runnerStateLock.withLock { $0.failureDetail }
+    }
+
+    static func resetRunnerDiagnostics() {
+        runnerStateLock.withLock {
+            $0.sawNotInstalled = false
+            $0.failureSummary = nil
+            $0.failureDetail = nil
+        }
+    }
+
+    private static func classifyRunnerFailure(_ message: String) -> (summary: String, detail: String)? {
+        if message.contains("xctest_runner=bootstrap_failed") {
+            let raw = message.replacingOccurrences(of: "xctest_runner=bootstrap_failed desc=", with: "")
+            if raw.contains("code 103") || raw.localizedCaseInsensitiveContains("untrusted") {
+                return ("开发者证书未受信任（请到 设置 → 通用 → VPN 与设备管理 信任）", raw)
+            }
+            return ("Runner 引导失败（\(raw.prefix(90))）", raw)
+        }
+        if message.contains("xctest_runner=ui_init_failed") {
+            let raw = message.replacingOccurrences(of: "xctest_runner=ui_init_failed desc=", with: "")
+            return ("UI Testing 初始化失败（\(raw.prefix(90))）", raw)
+        }
+        if message.contains("xctest_runner=failed reason=") {
+            let raw = message.replacingOccurrences(of: "xctest_runner=failed reason=", with: "")
+            return (summarizeRustError(raw), raw)
+        }
+        if message.contains("xctest_runner=exited_error err=") {
+            let raw = message.replacingOccurrences(of: "xctest_runner=exited_error err=", with: "")
+            return (summarizeRustError(raw), raw)
+        }
+        if message.contains("xctest_runner=exited_ok") {
+            return ("Runner 测试计划意外提前退出", message)
+        }
+        return nil
+    }
+
+    private static func summarizeRustError(_ raw: String) -> String {
+        if raw.contains("ServiceNotFound") {
+            return "未找到机内 testmanagerd / dtservicehub 开发者服务（请确认 DDI 已挂载）"
+        }
+        if raw.contains("TestRunnerTimeout") {
+            return "Runner 进程未回连 testmanagerd（驱动通道超时）"
+        }
+        if raw.contains("TestRunnerDisconnected") {
+            return "Runner 进程连接已断开"
+        }
+        if raw.contains("requireContainerAccess") {
+            return "AppService listapps 协议字段不兼容"
+        }
+        if raw.contains("code 103") || raw.localizedCaseInsensitiveContains("untrusted") {
+            return "开发者证书未受信任"
+        }
+        let compact = raw.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(compact.prefix(96))
     }
 
     private static let installed: Bool = {
@@ -74,7 +138,17 @@ private enum DeviceHubFFIDiagnosticsBridge {
             guard let cMessage else { return }
             let message = String(cString: cMessage)
             if message.contains("xctest_runner=not_installed") {
-                notInstalledLock.withLock { $0 = true }
+                runnerStateLock.withLock {
+                    $0.sawNotInstalled = true
+                    $0.failureDetail = message
+                }
+            } else if let classified = classifyRunnerFailure(message) {
+                runnerStateLock.withLock {
+                    if $0.failureSummary == nil {
+                        $0.failureSummary = classified.summary
+                        $0.failureDetail = classified.detail
+                    }
+                }
             }
             switch level {
             case 0:
@@ -166,6 +240,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
     /// Fired after any synthetic HID command (touch, key, hardware button) is dispatched to DeviceHub.
     var onHIDCommandSent: (@MainActor () -> Void)?
     var lastErrorDetail: String? { driver.lastErrorDetail }
+    var lastRunnerErrorDetail: String? { DeviceHubFFIDiagnosticsBridge.lastRunnerFailureDetail }
 
     /// - Parameters:
     ///   - tunnel: Shared embedded tunnel controller (optional; creates one if omitted).
@@ -267,7 +342,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
         let bundleID = configuration.runnerBundleIdentifier
         let testBundleName = configuration.runnerTestBundleName
         let port = configuration.runnerPort
-        DeviceHubFFIDiagnosticsBridge.resetRunnerNotInstalledFlag()
+        DeviceHubFFIDiagnosticsBridge.resetRunnerDiagnostics()
 
         let task = Task<XCTestRunnerHealth, Error> { @MainActor [weak self] in
             defer { self?.runnerBootstrapTask = nil }
@@ -281,8 +356,9 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
                     }
                 },
                 isNotInstalled: { DeviceHubFFIDiagnosticsBridge.sawRunnerNotInstalled },
+                failureReason: { DeviceHubFFIDiagnosticsBridge.lastRunnerFailureSummary },
                 pollInterval: .milliseconds(300),
-                maxAttempts: 50,
+                maxAttempts: 100,
                 onState: { [weak self] newState in
                     Task { @MainActor in
                         self?.runnerState = newState
@@ -292,6 +368,18 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
         }
         runnerBootstrapTask = task
         return try await task.value
+    }
+
+    func retryRunnerLaunch() {
+        guard state.isReady else { return }
+        runnerBootstrapTask?.cancel()
+        runnerBootstrapTask = nil
+        _ = dh_stop_xctest_runner()
+        runnerState = .idle
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = try? await self.ensureRunnerReady()
+        }
     }
 
     // MARK: PhoneControlDriver

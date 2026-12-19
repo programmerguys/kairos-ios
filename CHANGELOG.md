@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-19
+
+### Fixed
+- **Fixed iOS 27 `KairosRunner` launch failure (`CoreDevice` `listapps` missing `requireContainerAccess`)**:
+  - Real-device `kairos-diagnostics.jsonl` logs on iPhone Duo (iOS 27.4) revealed `com.apple.coredevice.feature.listapps` rejected `idevice`'s `AppServiceClient::list_apps` with `NSCocoaErrorDomain code 4865: "Expected to find key requireContainerAccess."`.
+  - Patched `idevice`'s `AppServiceClient::list_apps` in `Scripts/devicehub/build-pairing.sh` to send iOS 27's required keys (`requireContainerAccess: false`, `includeAppGroupIdentifiers: false`, `includeContainerPaths: false`) with resilient `#[serde(default)]` deserialization on `AppListEntry`, plus an automatic DVT `ApplicationListingClient` (`com.apple.instruments.server.services.device.applictionListing`) fallback so runner path discovery never depends on a single CoreDevice schema.
+  - Fixed `dvt/xctest` `build_launch_env` on iOS 17+/27: removed the erroneous literal `$` prefix on `DYLD_FRAMEWORK_PATH`/`DYLD_LIBRARY_PATH`, included `/System/Developer/Library/PrivateFrameworks`, omitted nonexistent `/Developer/usr/lib/libMainThreadChecker.dylib` on iOS 17+ (`MTC_CRASH_ON_REPORT=0`), trimmed trailing `/` and optional `file://` prefix from `runner_app_path`, and added `com.apple.dt.testmanagerd.remote.automation` fallback + granular stage diagnostics in `run_over_rsd`.
+- **Immediate Runner Error Surfacing & Loopback Hardening**:
+  - `XCTestRunnerClient`'s default `URLSessionConfiguration.ephemeral` now sets `connectionProxyDictionary = [:]` so Shadowrocket / system HTTP/SOCKS proxies never intercept `http://127.0.0.1:8789`.
+  - `DeviceHubFFIDiagnosticsBridge` + `XCTestRunnerBootstrapper` now immediately short-circuit on Rust launch/bootstrap errors (instead of waiting 15s for a generic timeout) and display actionable root-cause diagnostics plus a one-tap「重试」button in the Drawer phone card, while expanding cold-start UI testing poll budget to 30s.
+
 ## [0.2.0] - 2026-12-19
 
 ### Added

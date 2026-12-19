@@ -50,6 +50,7 @@ public enum XCTestRunnerError: Error, LocalizedError, Equatable, Sendable {
     case serverReportedFailure(String)
     case notInstalled
     case launchFailed(Int32)
+    case launchFailure(String)
     case launchTimedOut
 
     public var errorDescription: String? {
@@ -64,6 +65,8 @@ public enum XCTestRunnerError: Error, LocalizedError, Equatable, Sendable {
             return "未检测到 KairosRunner，请先将 KairosRunner 安装到此 iPhone"
         case .launchFailed(let rc):
             return "无法通过 DeviceHub 拉起 KairosRunner (rc=\(rc))"
+        case .launchFailure(let reason):
+            return "KairosRunner 拉起失败：\(reason)"
         case .launchTimedOut:
             return "等待 KairosRunner 就绪超时，请确认 KairosRunner 已安装并受信任"
         }
@@ -94,6 +97,8 @@ public final class XCTestRunnerClient: Sendable {
             config.waitsForConnectivity = false
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
             config.httpShouldSetCookies = false
+            // Never route loopback 127.0.0.1 requests through Shadowrocket or system HTTP/SOCKS proxies.
+            config.connectionProxyDictionary = [:]
             let session = URLSession(configuration: config)
             self.transport = { request in
                 try await session.data(for: request)
@@ -225,6 +230,7 @@ public enum XCTestRunnerBootstrapper {
         client: XCTestRunnerClient,
         launch: @Sendable () -> Int32,
         isNotInstalled: @Sendable () -> Bool = { false },
+        failureReason: @Sendable () -> String? = { nil },
         pollInterval: Duration = .milliseconds(300),
         maxAttempts: Int = 50,
         sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
@@ -249,6 +255,10 @@ public enum XCTestRunnerBootstrapper {
                 onState(.notInstalled)
                 throw XCTestRunnerError.notInstalled
             }
+            if let reason = failureReason(), !reason.isEmpty {
+                onState(.failed(reason))
+                throw XCTestRunnerError.launchFailure(reason)
+            }
             if let health = try? await client.health(timeout: 1.0) {
                 onState(.ready(width: health.width, height: health.height, orientation: health.orientation))
                 return health
@@ -259,6 +269,10 @@ public enum XCTestRunnerBootstrapper {
         if isNotInstalled() {
             onState(.notInstalled)
             throw XCTestRunnerError.notInstalled
+        }
+        if let reason = failureReason(), !reason.isEmpty {
+            onState(.failed(reason))
+            throw XCTestRunnerError.launchFailure(reason)
         }
         onState(.failed("启动超时"))
         throw XCTestRunnerError.launchTimedOut
