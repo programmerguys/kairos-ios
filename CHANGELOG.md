@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.11] - 2026-12-19
+
+### Fixed
+- **Root-caused and eliminated `DeviceHubError.secureConnectionFailed (error 16)` & `notReady` disconnect on `pressHome` during active WebRTC voice sessions (`DeviceHubFFI`)**:
+  - `pressHome` (`ControlCommand::HardwareButton`, routed to `IndigoHidClient`) no longer triggers `HidAuthSession::ensure_active()`; only `Touch` and `Keyboard` (`UniversalHidServiceClient`) enter `HidAuthSession`.
+  - `HidAuthSession::ensure_active()` now attempts **video-only** `displayservice` media stream first (zero audio session impact, avoiding iOS `CoreDeviceError 9022: "A phone or VoIP call is currently in progress on the device."` when WebRTC `RTCAudioSession` is active), falling back to `audio -> video` only when video-only fails for non-VoIP reasons.
+  - `HidAuthSession` and single HID command failures are now strictly non-fatal in `run_png_input_probe`: they emit structured `DeviceHubFFI` diagnostics and fall back cleanly instead of terminating the `DeviceHub` session with `secureConnectionFailed (error 16)`.
+- **Active-display `name` matching & immediate fold/unfold HID surface refresh (`DeviceHubFFI`)**:
+  - `ActiveDisplayInfo` now also parses `name` (e.g. `LCD-1`), and `pick_touch_service_id` matches `uniqueId` first (e.g. `987-654-321` -> `257`, `123-456-789` -> `258`), then `name`, before primary/secondary digitizer fallback.
+  - Within the `4.5s` `HID_AUTH_IDLE_MS` window, `run_png_input_probe` now checks `auth.active_display_id != Some(current_display_id)` and refreshes `touch_service_id` immediately whenever the active display changes (fold/unfold).
+
 ## [0.1.10] - 2026-12-19
 
 ### Fixed

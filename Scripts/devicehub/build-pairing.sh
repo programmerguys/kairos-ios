@@ -190,6 +190,7 @@ patch('Rust/DeviceHubFFI/src/protocol.rs', [
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ActiveDisplayInfo {
     unique_id: String,
+    name: Option<String>,
     display_id: Option<i64>,
     primary: bool,
     current_orientation: Option<DhOrientation>,
@@ -198,8 +199,14 @@ struct ActiveDisplayInfo {
 
 impl ActiveDisplayInfo {
     fn is_secondary(&self) -> bool {
-        !self.primary || self.unique_id.contains("LCD-1")
+        !self.primary
+            || self.unique_id.contains("LCD-1")
+            || self.name.as_deref().map(|n| n.contains("LCD-1")).unwrap_or(false)
     }
+}
+
+fn command_needs_hid_auth(command: &ControlCommand) -> bool {
+    matches!(command, ControlCommand::Touch(_) | ControlCommand::Keyboard(_))
 }
 
 fn parse_display_orientation(value: Option<&plist::Value>) -> Option<DhOrientation> {
@@ -283,6 +290,12 @@ fn pick_active_display_info(value: &plist::Value) -> (Option<ActiveDisplayInfo>,
             .map(|s| s.to_string());
         let Some(uid) = uid else { continue };
 
+        let name = dict
+            .get("name")
+            .or_else(|| dict.get("displayName"))
+            .or_else(|| dict.get("productName"))
+            .and_then(|v| v.as_string())
+            .map(|s| s.to_string());
         let display_id = parse_display_id_field(dict);
         let active = dict
             .get("active")
@@ -309,12 +322,13 @@ fn pick_active_display_info(value: &plist::Value) -> (Option<ActiveDisplayInfo>,
         let native_orientation = parse_display_orientation(dict.get("nativeOrientation"));
 
         summaries.push(format!(
-            "{{uid={},id={:?},pri={},act={},lit={},ori={:?},nat={:?}}}",
-            uid, display_id, primary, active, backlight_on, current_orientation, native_orientation
+            "{{uid={},name={:?},id={:?},pri={},act={},lit={},ori={:?},nat={:?}}}",
+            uid, name, display_id, primary, active, backlight_on, current_orientation, native_orientation
         ));
 
         let info = ActiveDisplayInfo {
             unique_id: uid,
+            name,
             display_id,
             primary,
             current_orientation,
@@ -353,15 +367,22 @@ fn pick_touch_service_id(
     if digitizers.len() == 1 {
         return digitizers[0].service_id;
     }
-    let is_secondary = active_display.map(|d| d.is_secondary()).unwrap_or(false);
-    if is_secondary {
-        if let Some(uid) = active_display.map(|d| d.unique_id.as_str()) {
+    if let Some(active) = active_display {
+        if let Some(matched) = digitizers.iter().find(|s| {
+            s.product.as_deref().map(|p| p.contains(active.unique_id.as_str())).unwrap_or(false)
+        }) {
+            return matched.service_id;
+        }
+        if let Some(name) = active.name.as_deref().filter(|n| !n.is_empty()) {
             if let Some(matched) = digitizers.iter().find(|s| {
-                s.product.as_deref().map(|p| p.contains(uid)).unwrap_or(false)
+                s.product.as_deref().map(|p| p.contains(name)).unwrap_or(false)
             }) {
                 return matched.service_id;
             }
         }
+    }
+    let is_secondary = active_display.map(|d| d.is_secondary()).unwrap_or(false);
+    if is_secondary {
         if let Some(non_main) = digitizers.iter().find(|s| {
             s.service_id != idevice::services::core_device::hid::DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
                 && s.service_id != idevice::services::core_device::hid::DIGITIZER_SURFACE_TOUCHSCREEN_GESTURE
@@ -554,7 +575,78 @@ impl HidAuthSession {
             candidate_ids.push(PRIMARY_DISPLAY_ID);
         }
 
-        // Strict upstream order: audio -> video with the same client_session_id.
+        // Pass 1: Video-only first (zero audio session impact, avoids CoreDeviceError 9022
+        // "A phone or VoIP call is currently in progress on the device." during WebRTC voice).
+        let mut last_video_only_err = String::from("no_candidate");
+        let mut voip_call_blocked = false;
+        for &display_id in &candidate_ids {
+            let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+            let our_video_ssrc = nonzero_video_ssrc(uuid::Uuid::new_v4());
+            let Ok(video_offer) =
+                build_userspace_video_offer(&video_call_id, &call_info, our_video_ssrc)
+            else {
+                last_video_only_err = "video_offer_build".into();
+                continue;
+            };
+            let video_parameters = build_start_video_parameters(
+                &self.receiver_ip,
+                self.video_udp.local_port(),
+                &self.sender_ip,
+                VIDEO_SENDER_PORT,
+                video_offer,
+                CLIENT_SUPPORTED_FEATURES,
+                display_id,
+                client_session_id,
+            );
+            match tokio::time::timeout(HID_AUTH_START_TIMEOUT, display.start_media_stream(video_parameters)).await {
+                Ok(Ok(_)) => {
+                    self.active = true;
+                    self.active_display_id = Some(display_id);
+                    crate::emit_diagnostic(
+                        1,
+                        &format!(
+                            "hid_auth_stream=ok mode=video_only display_id={} active_uid={:?} elapsed_ms={}",
+                            display_id,
+                            active_display.map(|d| d.unique_id.as_str()),
+                            started.elapsed().as_millis()
+                        ),
+                    );
+                    // Wait 300ms for backboardd to re-match authenticated HID surfaces.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    return Ok(true);
+                }
+                Ok(Err(err)) => {
+                    let err_str = format!("{err:?}");
+                    last_video_only_err = format!("display_id={display_id} err={err_str}");
+                    if err_str.contains("9022") || err_str.contains("VoIP call") {
+                        voip_call_blocked = true;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    last_video_only_err = format!("display_id={display_id} timeout");
+                }
+            }
+        }
+
+        if voip_call_blocked {
+            crate::emit_diagnostic(
+                2,
+                &format!(
+                    "hid_auth_stream=deferred reason=voip_call_9022 detail={} elapsed_ms={}",
+                    last_video_only_err,
+                    started.elapsed().as_millis()
+                ),
+            );
+            self.client = None;
+            self.active = false;
+            self.active_display_id = None;
+            self.idle_deadline = None;
+            return Err(media_start_failure());
+        }
+
+        // Pass 2: Fallback audio -> video with a fresh client_session_id if iOS requires audio setup first.
+        let av_session_id = uuid::Uuid::new_v4();
         let audio_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
         let audio_offer = build_screen_audio_offer(&audio_call_id, &call_info).map_err(|_| {
             crate::emit_diagnostic(3, "hid_auth_stream=failed reason=audio_offer_build");
@@ -567,7 +659,7 @@ impl HidAuthSession {
             AUDIO_SENDER_PORT,
             audio_offer,
             CLIENT_SUPPORTED_FEATURES,
-            client_session_id,
+            av_session_id,
         );
         match tokio::time::timeout(HID_AUTH_START_TIMEOUT, display.start_media_stream(audio_parameters)).await {
             Ok(Ok(_)) => {}
@@ -575,7 +667,8 @@ impl HidAuthSession {
                 crate::emit_diagnostic(
                     3,
                     &format!(
-                        "hid_auth_stream=failed stage=audio err={err:?} elapsed_ms={}",
+                        "hid_auth_stream=failed stage=audio video_only=({}) err={err:?} elapsed_ms={}",
+                        last_video_only_err,
                         started.elapsed().as_millis()
                     ),
                 );
@@ -589,7 +682,8 @@ impl HidAuthSession {
                 crate::emit_diagnostic(
                     3,
                     &format!(
-                        "hid_auth_stream=failed stage=audio reason=timeout elapsed_ms={}",
+                        "hid_auth_stream=failed stage=audio video_only=({}) reason=timeout elapsed_ms={}",
+                        last_video_only_err,
                         started.elapsed().as_millis()
                     ),
                 );
@@ -602,7 +696,7 @@ impl HidAuthSession {
         }
 
         let mut last_video_err = String::from("no_candidate");
-        for display_id in candidate_ids {
+        for &display_id in &candidate_ids {
             let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
             let our_video_ssrc = nonzero_video_ssrc(uuid::Uuid::new_v4());
             let Ok(video_offer) =
@@ -619,7 +713,7 @@ impl HidAuthSession {
                 video_offer,
                 CLIENT_SUPPORTED_FEATURES,
                 display_id,
-                client_session_id,
+                av_session_id,
             );
             match tokio::time::timeout(HID_AUTH_START_TIMEOUT, display.start_media_stream(video_parameters)).await {
                 Ok(Ok(_)) => {
@@ -651,7 +745,8 @@ impl HidAuthSession {
         crate::emit_diagnostic(
             3,
             &format!(
-                "hid_auth_stream=failed stage=video detail={} elapsed_ms={}",
+                "hid_auth_stream=failed stage=video video_only=({}) detail={} elapsed_ms={}",
+                last_video_only_err,
                 last_video_err,
                 started.elapsed().as_millis()
             ),
@@ -789,62 +884,118 @@ async fn read_dvt_probe_frame(
     ("    let result = 'probe: loop {", """    let mut screen = open_screenshot_service(readiness, adapter, handshake).await.ok();
     let mut active_display = query_active_display_info(adapter, handshake).await;
     let mut touch_service_id = refresh_touch_surface(&mut universal_hid, active_display.as_ref()).await;
+    let mut last_touch_display_uid = active_display.as_ref().map(|d| d.unique_id.clone());
     let mut frame_counter: u32 = 0;
     let mut consecutive_capture_failures: u32 = 0;
     let mut pending_hid_command: Option<ControlCommand> = None;
     let result = 'probe: loop {
+        if active_display.as_ref().map(|d| d.unique_id.as_str()) != last_touch_display_uid.as_deref() {
+            touch_service_id = refresh_touch_surface(&mut universal_hid, active_display.as_ref()).await;
+            last_touch_display_uid = active_display.as_ref().map(|d| d.unique_id.clone());
+        }
         if let Some(command) = pending_hid_command.take() {
-            if let Some(ref mut auth) = hid_auth {
-                if let Err(failure) = auth.reconnect_client(adapter, handshake).await {
-                    break 'probe Err(failure);
-                }
-                match auth.ensure_active(active_display.as_ref()).await {
-                    Ok(true) => {
-                        // Stream newly established & settled 300ms: reconnect UniversalHidServiceClient
-                        // so dtuhidd/backboardd binds the authenticated HID surface, then enumerate surfaces.
-                        universal_hid = match stage(
-                            INPUT_TIMEOUT,
-                            input_service_connection_failed(),
-                            UniversalHidServiceClient::connect_rsd(adapter, handshake),
-                        ).await {
-                            Ok(client) => client,
-                            Err(failure) => break 'probe Err(failure),
-                        };
-                        keyboard_service_id = match stage(
-                            INPUT_TIMEOUT,
-                            input_service_connection_failed(),
-                            universal_hid.create_keyboard_service(&KeyboardServiceConfiguration::default()),
-                        ).await {
-                            Ok(id) => id,
-                            Err(failure) => break 'probe Err(failure),
-                        };
-                        touch_service_id = refresh_touch_surface(&mut universal_hid, active_display.as_ref()).await;
-                    }
-                    Ok(false) => {}
-                    Err(failure) => {
-                        break 'probe Err(failure);
+            if command_needs_hid_auth(&command) {
+                if let Some(ref mut auth) = hid_auth {
+                    match auth.reconnect_client(adapter, handshake).await {
+                        Ok(()) => match auth.ensure_active(active_display.as_ref()).await {
+                            Ok(true) => {
+                                // Stream newly established & settled 300ms: reconnect UniversalHidServiceClient
+                                // so dtuhidd/backboardd binds the authenticated HID surface, then enumerate surfaces.
+                                match stage(
+                                    INPUT_TIMEOUT,
+                                    input_service_connection_failed(),
+                                    UniversalHidServiceClient::connect_rsd(adapter, handshake),
+                                ).await {
+                                    Ok(mut client) => {
+                                        match stage(
+                                            INPUT_TIMEOUT,
+                                            input_service_connection_failed(),
+                                            client.create_keyboard_service(&KeyboardServiceConfiguration::default()),
+                                        ).await {
+                                            Ok(id) => {
+                                                universal_hid = client;
+                                                keyboard_service_id = id;
+                                                touch_service_id = refresh_touch_surface(&mut universal_hid, active_display.as_ref()).await;
+                                                last_touch_display_uid = active_display.as_ref().map(|d| d.unique_id.clone());
+                                            }
+                                            Err(failure) => {
+                                                crate::emit_diagnostic(
+                                                    3,
+                                                    &format!(
+                                                        "hid_auth_stream=keyboard_recreate_failed code={} stage={} keeping_existing_hid=true",
+                                                        failure.code, failure.stage
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(failure) => {
+                                        crate::emit_diagnostic(
+                                            3,
+                                            &format!(
+                                                "hid_auth_stream=hid_reconnect_failed code={} stage={} keeping_existing_hid=true",
+                                                failure.code, failure.stage
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(failure) => {
+                                // NEVER kill the DeviceHub session on a single HidAuthSession failure.
+                                crate::emit_diagnostic(
+                                    2,
+                                    &format!(
+                                        "hid_auth_stream=nonfatal_fallback code={} stage={} proceeding_without_display_auth=true",
+                                        failure.code, failure.stage
+                                    ),
+                                );
+                            }
+                        },
+                        Err(failure) => {
+                            crate::emit_diagnostic(
+                                2,
+                                &format!(
+                                    "hid_auth_stream=reconnect_failed code={} stage={} proceeding_without_display_auth=true",
+                                    failure.code, failure.stage
+                                ),
+                            );
+                        }
                     }
                 }
             }
             if let Err(failure) = handle_control_command(command, None, 0,
                 &mut universal_hid, touch_service_id, keyboard_service_id, &mut indigo_hid,
                 &mut orientation, &mut cleanup).await {
-                break 'probe Err(failure);
+                crate::emit_diagnostic(
+                    3,
+                    &format!(
+                        "hid_command_failed code={} stage={} msg={} session_kept_alive=true",
+                        failure.code, failure.stage, failure.message
+                    ),
+                );
             }
         }
         if frame_counter > 0 && frame_counter % 25 == 0 {
             if let Ok(refreshed_ori) = orientation.current_orientation().await {
                 current_orientation = refreshed_ori;
             }
-        }"""),
+        }
+        let current_display_id = active_display
+            .as_ref()
+            .and_then(|d| d.display_id)
+            .unwrap_or(PRIMARY_DISPLAY_ID);"""),
     ("        loop {\n            tokio::select! {",
      """        loop {
             let auth_deadline = hid_auth.as_ref().and_then(|a| if a.active { a.idle_deadline } else { None });
             tokio::select! {"""),
-    ("                    if let Err(failure) = handle_control_command(command, None, 0,\n                        &mut universal_hid, keyboard_service_id, &mut indigo_hid,\n                        &mut orientation, &mut cleanup).await {",
-     """                    if !matches!(command, ControlCommand::ReleaseAllInput) {
+    ("                    if let Err(failure) = handle_control_command(command, None, 0,\n                        &mut universal_hid, keyboard_service_id, &mut indigo_hid,\n                        &mut orientation, &mut cleanup).await {\n                        break 'probe Err(failure);\n                    }",
+     """                    if command_needs_hid_auth(&command) {
                         if let Some(ref mut auth) = hid_auth {
-                            if !auth.active || auth.client.is_none() {
+                            if !auth.active
+                                || auth.client.is_none()
+                                || auth.active_display_id != Some(current_display_id)
+                            {
                                 pending_hid_command = Some(command);
                                 break;
                             }
@@ -853,7 +1004,15 @@ async fn read_dvt_probe_frame(
                     }
                     if let Err(failure) = handle_control_command(command, None, 0,
                         &mut universal_hid, touch_service_id, keyboard_service_id, &mut indigo_hid,
-                        &mut orientation, &mut cleanup).await {"""),
+                        &mut orientation, &mut cleanup).await {
+                        crate::emit_diagnostic(
+                            3,
+                            &format!(
+                                "hid_command_failed code={} stage={} msg={} session_kept_alive=true",
+                                failure.code, failure.stage, failure.message
+                            ),
+                        );
+                    }"""),
     ("                outcome = &mut capture => {",
      """                _ = async {
                     match auth_deadline {
