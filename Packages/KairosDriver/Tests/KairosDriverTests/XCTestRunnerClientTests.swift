@@ -220,6 +220,32 @@ struct XCTestRunnerClientTests {
         }
         #expect(states.all() == [.launching, .failed("启动超时")])
     }
+
+    @Test("bootstrapper includes stuck stage name when launch times out")
+    func bootstrapTimeoutIncludesStage() async {
+        let states = LockedStates()
+        let client = XCTestRunnerClient { _ in
+            throw URLError(.cannotConnectToHost)
+        }
+
+        do {
+            _ = try await XCTestRunnerBootstrapper.ensureReady(
+                client: client,
+                launch: { 0 },
+                currentStage: { "waiting_driver_channel" },
+                pollInterval: .milliseconds(1),
+                maxAttempts: 2,
+                sleep: { _ in },
+                onState: { states.append($0) }
+            )
+            Issue.record("Expected launchTimedOut error")
+        } catch let err as XCTestRunnerError {
+            #expect(err == .launchTimedOut)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+        #expect(states.all() == [.launching, .failed("启动超时（卡在 stage=waiting_driver_channel）")])
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {

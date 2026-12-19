@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.2] - 2026-12-19
+
+### Fixed
+- **Fixed iOS 27.4 `KairosRunner` 30-second launch timeout (`appservice listapps` indefinite hang)**:
+  - Live `kairos-diagnostics.jsonl` + console traces on physical iPhone Duo (iOS 27.4) proved `com.apple.coredevice.appservice` `listapps` over RemoteXPC stalls indefinitely without returning or erroring (blocking before `dvt/xctest` launch ever began), whereas DVT `ApplicationListingClient` (`com.apple.instruments.server.services.device.applictionListing` over `dtservicehub` with full DTX capability handshake) resolves `KairosRunner-Runner`'s `BundlePath` + `Container` reliably and launches `KairosRunner` through `testmanagerd` to `127.0.0.1:8789/health` readiness in seconds.
+  - Promoted DVT `ApplicationListingClient` (using proper `perform_handshake` over `dtservicehub`) to the primary app resolver in `Scripts/devicehub/build-pairing.sh`, added bounded timeouts across every app-lookup and `run_over_rsd` DTX step (`dvt_listing_connect`, `dvt_listing_query`, `dvt_connect`, `testmanagerd_ctrl_connect`, `testmanagerd_main_connect`, `open_*_proxy`, `init_*_session`, `launch_runner`, `authorize_test`, `waiting_driver_channel`, `start_test_plan`, `test_plan_started`), and kept `AppServiceClient::list_developer_apps` (`requireContainerAccess: true`, `includeContainerPaths: true`, 5s timeout) as secondary fallback.
+- **Zero-Blindspot Stage Surfacing in Swift UI**:
+  - `DeviceHubFFIDiagnosticsBridge` + `XCTestRunnerBootstrapper` now track the latest `xctest_runner.stage` token and surface it directly on timeout (`启动超时（卡在 stage=xxx）`) as well as in the Drawer diagnostic readout box, with unit test coverage in `XCTestRunnerClientTests`.
+
 ## [0.2.1] - 2026-12-19
 
 ### Fixed

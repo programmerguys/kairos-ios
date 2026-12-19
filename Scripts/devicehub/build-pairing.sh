@@ -59,7 +59,12 @@ pub struct AppListEntry {
     pub name: String,
     #[serde(rename = "isFirstParty", default)]
     pub is_first_party: bool,
+    #[serde(default)]
     pub path: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(rename = "dataContainerPath", default)]
+    pub data_container_path: Option<String>,
     #[serde(rename = "bundleIdentifier")]
     pub bundle_identifier: String,
     #[serde(rename = "isDeveloperApp", default)]
@@ -73,6 +78,22 @@ pub struct AppListEntry {
     #[serde(rename = "isAppClip", default)]
     pub is_app_clip: bool,
     pub version: Option<String>,
+}
+
+impl AppListEntry {
+    pub fn resolved_path(&self) -> Option<String> {
+        let raw = if !self.path.is_empty() {
+            self.path.as_str()
+        } else {
+            self.url.as_deref()?
+        };
+        let cleaned = raw.strip_prefix("file://").unwrap_or(raw).trim_end_matches('/');
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned.to_owned())
+        }
+    }
 }'''),
     ('''        let options = crate::plist!(dict {
             "includeAppClips": app_clips,
@@ -91,6 +112,60 @@ pub struct AppListEntry {
             "includeAppGroupIdentifiers": false,
             "includeContainerPaths": false,
         });'''),
+    ('''        Ok(desd)
+    }
+
+    /// Launches an application by a bundle ID.''',
+     '''        Ok(desd)
+    }
+
+    /// Fast iOS 17+/27 developer-app query: sets `requireContainerAccess: true` and
+    /// `includeContainerPaths: true` so iOS only returns container-accessible developer
+    /// apps (e.g. Kairos + KairosRunner-Runner) along with `dataContainerPath` in <1s.
+    pub async fn list_developer_apps(&mut self) -> Result<Vec<AppListEntry>, IdeviceError> {
+        let options = crate::plist!(dict {
+            "includeAppClips": false,
+            "includeRemovableApps": true,
+            "includeHiddenApps": false,
+            "includeInternalApps": false,
+            "includeDefaultApps": false,
+            "requireContainerAccess": true,
+            "includeAppGroupIdentifiers": false,
+            "includeContainerPaths": true,
+        });
+        let res = self
+            .inner
+            .invoke_with_plist("com.apple.coredevice.feature.listapps", options)
+            .await?;
+
+        let res = match res.as_array() {
+            Some(a) => a,
+            None => {
+                warn!("CoreDevice list_developer_apps result was not an array");
+                return Err(IdeviceError::UnexpectedResponse(
+                    "list apps result was not an array".into(),
+                ));
+            }
+        };
+
+        let mut desd = Vec::new();
+        for r in res {
+            let r: AppListEntry = match plist::from_value(r) {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!("Failed to parse developer app entry: {e:?}");
+                    return Err(IdeviceError::UnexpectedResponse(
+                        "failed to parse app list entry".into(),
+                    ));
+                }
+            };
+            desd.push(r);
+        }
+
+        Ok(desd)
+    }
+
+    /// Launches an application by a bundle ID.'''),
     ('''        match plist::from_value(&res) {
             Ok(r) => Ok(r),
             Err(e) => {
@@ -124,6 +199,7 @@ mod kairos_ios27_app_service_tests {
             "bundleIdentifier": "io.haipro.kairos.runner.xctrunner",
             "name": "KairosRunner-Runner",
             "path": "/private/var/containers/Bundle/Application/UUID/KairosRunner-Runner.app/",
+            "dataContainerPath": "/private/var/mobile/Containers/Data/Application/DATA-UUID",
             "isRemovable": true,
             "isDeveloperApp": true,
             "isContainerAccessible": true,
@@ -132,9 +208,30 @@ mod kairos_ios27_app_service_tests {
         });
         let entry: AppListEntry = plist::from_value(&val).expect("iOS 27 AppListEntry must deserialize");
         assert_eq!(entry.bundle_identifier, "io.haipro.kairos.runner.xctrunner");
+        assert_eq!(
+            entry.resolved_path().as_deref(),
+            Some("/private/var/containers/Bundle/Application/UUID/KairosRunner-Runner.app")
+        );
+        assert_eq!(
+            entry.data_container_path.as_deref(),
+            Some("/private/var/mobile/Containers/Data/Application/DATA-UUID")
+        );
         assert!(entry.is_developer_app);
         assert!(!entry.is_first_party);
         assert!(!entry.is_hidden);
+    }
+
+    #[test]
+    fn app_list_entry_deserializes_url_fallback() {
+        let val = crate::plist!({
+            "bundleIdentifier": "io.haipro.kairos.runner.xctrunner",
+            "url": "file:///private/var/containers/Bundle/Application/UUID/KairosRunner-Runner.app/"
+        });
+        let entry: AppListEntry = plist::from_value(&val).expect("url-only AppListEntry must deserialize");
+        assert_eq!(
+            entry.resolved_path().as_deref(),
+            Some("/private/var/containers/Bundle/Application/UUID/KairosRunner-Runner.app")
+        );
     }
 }'''),
 ])
@@ -275,7 +372,132 @@ patch('Vendor/idevice/idevice/src/services/dvt/xctest/mod.rs', [
     pub fn new(provider: Arc<dyn IdeviceProvider>) -> Self {
         Self { provider }
     }''',
-     '''/// Runs an XCTest bundle directly over an already-established RSD tunnel (`AdapterHandle` + `RsdHandshake`),
+     '''async fn rsd_connect_bounded(
+    handle: &mut crate::tcp::handle::AdapterHandle,
+    handshake: &RsdHandshake,
+    service_name: &str,
+    label: &str,
+    include_process_control_callback: bool,
+    max_attempts: usize,
+    handshake_timeout: std::time::Duration,
+) -> Result<RemoteServerClient<Box<dyn ReadWrite>>, IdeviceError> {
+    let service = handshake
+        .services
+        .get(service_name)
+        .ok_or_else(|| {
+            warn!("RSD service not found: {}", service_name);
+            IdeviceError::ServiceNotFound
+        })?
+        .clone();
+    let port = service.port;
+
+    let mut last_err = None;
+    for attempt in 1..=max_attempts.max(1) {
+        let stream = crate::time::timeout(
+            std::time::Duration::from_secs(6),
+            handle.connect_to_service_port(port),
+        )
+        .await
+        .map_err(|_| IdeviceError::UnexpectedResponse(format!("{label}: tcp connect timeout on port {port}")))??;
+        let mut client = RemoteServerClient::with_label(stream, label);
+        match client
+            .perform_handshake(
+                Some(dtx_capabilities_dict(include_process_control_callback)),
+                handshake_timeout,
+            )
+            .await
+        {
+            Ok(_) => return Ok(client),
+            Err(error) => {
+                warn!(
+                    "[{}] RSD DTX handshake failed on attempt {}/{}: {}",
+                    label, attempt, max_attempts, error
+                );
+                last_err = Some(error);
+                if attempt < max_attempts {
+                    crate::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or(IdeviceError::UnexpectedResponse(format!(
+        "{label}: DTX handshake failed"
+    ))))
+}
+
+/// Resolves an installed app via DVT `ApplicationListingClient` using a proper DTX
+/// capability handshake over the active RSD tunnel.
+pub async fn resolve_app_via_dvt_rsd<F: Fn(&str) + Send>(
+    adapter: &mut crate::tcp::handle::AdapterHandle,
+    handshake: &RsdHandshake,
+    runner_bundle_id: &str,
+    alt_bundle_id: &str,
+    default_executable: &str,
+    on_stage: F,
+) -> Result<Option<(String, String, String, String)>, IdeviceError> {
+    on_stage("dvt_listing_connect");
+    let mut dvt = rsd_connect_bounded(
+        adapter,
+        handshake,
+        "com.apple.instruments.dtservicehub",
+        "dtservicehub-listing",
+        true,
+        2,
+        std::time::Duration::from_secs(6),
+    )
+    .await?;
+    on_stage("dvt_listing_query");
+    let mut listing = crate::time::timeout(
+        std::time::Duration::from_secs(6),
+        crate::services::dvt::application_listing::ApplicationListingClient::new(&mut dvt),
+    )
+    .await
+    .map_err(|_| IdeviceError::UnexpectedResponse("dvt application_listing channel open timeout".into()))??;
+    let apps = crate::time::timeout(
+        std::time::Duration::from_secs(8),
+        listing.installed_applications(),
+    )
+    .await
+    .map_err(|_| IdeviceError::UnexpectedResponse("dvt installed_applications timeout".into()))??;
+    for dict in apps {
+        let Some(bid) = dict.get("CFBundleIdentifier").and_then(|v| v.as_string()) else {
+            continue;
+        };
+        if bid == runner_bundle_id || bid == alt_bundle_id {
+            let Some(raw_path) = dict
+                .get("BundlePath")
+                .or_else(|| dict.get("Path"))
+                .and_then(|v| v.as_string())
+            else {
+                continue;
+            };
+            let container = dict
+                .get("Container")
+                .or_else(|| dict.get("ContainerPath"))
+                .and_then(|v| v.as_string())
+                .unwrap_or("")
+                .trim_end_matches('/')
+                .to_owned();
+            let executable = dict
+                .get("ExecutableName")
+                .or_else(|| dict.get("CFBundleExecutable"))
+                .and_then(|v| v.as_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_executable)
+                .to_owned();
+            return Ok(Some((
+                bid.to_owned(),
+                raw_path.strip_prefix("file://").unwrap_or(raw_path).trim_end_matches('/').to_owned(),
+                container,
+                executable,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Runs an XCTest bundle directly over an already-established RSD tunnel (`AdapterHandle` + `RsdHandshake`),
 /// enabling on-device self-launch without `lockdownd` or `usbmuxd`.
 pub async fn run_over_rsd<L: XCUITestListener, F: Fn(&str) + Send>(
     adapter: &mut crate::tcp::handle::AdapterHandle,
@@ -305,38 +527,87 @@ pub async fn run_over_rsd<L: XCUITestListener, F: Fn(&str) + Send>(
     };
 
     on_stage(&format!(
-        "rsd_connect dvt+testmanagerd svc={tm_service} bundle_url={}",
+        "dvt_connect svc=dtservicehub bundle_url={}",
         xctest_config.test_bundle_url
     ));
-
-    let mut dvt = rsd_connect(
+    let mut dvt = rsd_connect_bounded(
         adapter,
         handshake,
         "com.apple.instruments.dtservicehub",
         "dtservicehub",
         true,
+        2,
+        std::time::Duration::from_secs(8),
     )
     .await?;
-    let mut ctrl = rsd_connect(adapter, handshake, tm_service, "testmanagerd-ctrl", false).await?;
-    let mut main = rsd_connect(adapter, handshake, tm_service, "testmanagerd-main", false).await?;
 
-    on_stage("open_proxies");
-    let mut ctrl_proxy = TestManagerProxy::open(&mut ctrl, ios_major_version).await?;
-    let mut main_proxy = TestManagerProxy::open(&mut main, ios_major_version).await?;
-    let mut process_control = XCTestProcessControlChannel::open(&mut dvt).await?;
+    on_stage(&format!("testmanagerd_ctrl_connect svc={tm_service}"));
+    let mut ctrl = rsd_connect_bounded(
+        adapter,
+        handshake,
+        tm_service,
+        "testmanagerd-ctrl",
+        false,
+        2,
+        std::time::Duration::from_secs(8),
+    )
+    .await?;
+
+    on_stage(&format!("testmanagerd_main_connect svc={tm_service}"));
+    let mut main = rsd_connect_bounded(
+        adapter,
+        handshake,
+        tm_service,
+        "testmanagerd-main",
+        false,
+        2,
+        std::time::Duration::from_secs(8),
+    )
+    .await?;
+
+    on_stage("open_ctrl_proxy");
+    let mut ctrl_proxy = crate::time::timeout(
+        std::time::Duration::from_secs(8),
+        TestManagerProxy::open(&mut ctrl, ios_major_version),
+    )
+    .await
+    .map_err(|_| IdeviceError::UnexpectedResponse("open_ctrl_proxy timeout".into()))??;
+
+    on_stage("open_main_proxy");
+    let mut main_proxy = crate::time::timeout(
+        std::time::Duration::from_secs(8),
+        TestManagerProxy::open(&mut main, ios_major_version),
+    )
+    .await
+    .map_err(|_| IdeviceError::UnexpectedResponse("open_main_proxy timeout".into()))??;
+
+    on_stage("open_process_control");
+    let mut process_control = crate::time::timeout(
+        std::time::Duration::from_secs(8),
+        XCTestProcessControlChannel::open(&mut dvt),
+    )
+    .await
+    .map_err(|_| IdeviceError::UnexpectedResponse("open_process_control timeout".into()))??;
 
     let config_name = cfg.config_name().to_owned();
     initialize_testmanager_sessions(&mut ctrl_proxy, &mut main_proxy, &xctest_config).await?;
     register_early_driver_channel_handler(&mut main, &xctest_config).await;
-    on_stage("init_daemon_sessions");
-    initialize_testmanager_daemon_sessions(
-        &mut ctrl_proxy,
-        &mut main_proxy,
-        ios_major_version,
-        &session_id,
-        &xctest_config,
+
+    on_stage("init_ctrl_session");
+    crate::time::timeout(
+        std::time::Duration::from_secs(8),
+        ctrl_proxy.init_ctrl_session(ios_major_version),
     )
-    .await?;
+    .await
+    .map_err(|_| IdeviceError::UnexpectedResponse("init_ctrl_session timeout".into()))??;
+
+    on_stage("init_main_session");
+    crate::time::timeout(
+        std::time::Duration::from_secs(8),
+        main_proxy.init_session(ios_major_version, &session_id, &xctest_config),
+    )
+    .await
+    .map_err(|_| IdeviceError::UnexpectedResponse("init_main_session timeout".into()))??;
 
     let (launch_args, launch_env, launch_options) = build_launch_env(
         ios_major_version,
@@ -349,25 +620,46 @@ pub async fn run_over_rsd<L: XCUITestListener, F: Fn(&str) + Send>(
         cfg.runner_args.as_deref(),
     );
 
-    on_stage("launch_and_authorize");
-    let pid = launch_and_authorize_test_runner(
-        &mut ctrl_proxy,
-        &mut process_control,
-        ios_major_version,
-        &cfg.runner_bundle_id,
-        launch_args,
-        launch_env,
-        launch_options,
+    on_stage("launch_runner");
+    let pid = crate::time::timeout(
+        std::time::Duration::from_secs(12),
+        process_control.launch_suspended_process(
+            &cfg.runner_bundle_id,
+            launch_args,
+            launch_env,
+            launch_options,
+        ),
     )
-    .await?;
+    .await
+    .map_err(|_| IdeviceError::UnexpectedResponse("launch_runner timeout".into()))??;
 
-    on_stage(&format!("authorized pid={pid} waiting_driver_channel"));
-    let driver_channel = start_test_plan_session(&mut main, &mut main_proxy).await?;
+    on_stage(&format!("authorize_test pid={pid}"));
+    if ios_major_version < 17 {
+        crate::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    crate::time::timeout(
+        std::time::Duration::from_secs(15),
+        ctrl_proxy.authorize_test(ios_major_version, pid),
+    )
+    .await
+    .map_err(|_| IdeviceError::UnexpectedResponse(format!("authorize_test timeout pid={pid}")))??;
+
+    on_stage(&format!("waiting_driver_channel pid={pid}"));
+    let mut driver_proxy = DriverProxy::wait(&mut main, 20.0).await?;
+
+    on_stage(&format!("start_test_plan pid={pid}"));
+    crate::time::timeout(
+        std::time::Duration::from_secs(10),
+        driver_proxy.start_executing_test_plan(),
+    )
+    .await
+    .map_err(|_| IdeviceError::UnexpectedResponse(format!("start_test_plan timeout pid={pid}")))??;
+    driver_proxy.channel.clear_incoming_handler().await;
 
     on_stage(&format!("test_plan_started pid={pid}"));
     run_dispatch_loop_until_done_or_disconnect(
         &mut main,
-        driver_channel,
+        driver_proxy.channel,
         &xctest_config,
         listener,
         timeout,
@@ -886,53 +1178,21 @@ async fn resolve_runner_via_dvt_listing(
     alt_with_suffix: String,
     default_executable: String,
 ) -> Result<Option<ResolvedRunnerApp>, IdeviceError> {
-    let Some(dvt_port) = handshake
-        .services
-        .get("com.apple.instruments.dtservicehub")
-        .map(|s| s.port)
-    else {
-        return Err(IdeviceError::ServiceNotFound);
-    };
-    let dvt_stream = adapter.connect(dvt_port).await?;
-    let mut dvt = idevice::dvt::remote_server::RemoteServerClient::new(dvt_stream);
-    let _ = dvt.read_message(0).await;
-    let mut listing = idevice::dvt::application_listing::ApplicationListingClient::new(&mut dvt).await?;
-    let apps = listing.installed_applications().await?;
-    for dict in apps {
-        let Some(bid) = dict.get("CFBundleIdentifier").and_then(|v| v.as_string()) else {
-            continue;
-        };
-        if bid == runner_bundle_id || bid == alt_with_suffix {
-            let Some(raw_path) = dict
-                .get("BundlePath")
-                .or_else(|| dict.get("Path"))
-                .and_then(|v| v.as_string())
-            else {
-                continue;
-            };
-            let container = dict
-                .get("Container")
-                .or_else(|| dict.get("ContainerPath"))
-                .and_then(|v| v.as_string())
-                .unwrap_or("")
-                .trim_end_matches('/')
-                .to_owned();
-            let executable = dict
-                .get("ExecutableName")
-                .or_else(|| dict.get("CFBundleExecutable"))
-                .and_then(|v| v.as_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&default_executable)
-                .to_owned();
-            return Ok(Some(ResolvedRunnerApp {
-                bundle_id: bid.to_owned(),
-                app_path: raw_path.trim_end_matches('/').to_owned(),
-                container_path: container,
-                executable_name: executable,
-            }));
-        }
-    }
-    Ok(None)
+    let found = idevice::services::dvt::xctest::resolve_app_via_dvt_rsd(
+        &mut adapter,
+        &handshake,
+        &runner_bundle_id,
+        &alt_with_suffix,
+        &default_executable,
+        |stage| crate::emit_diagnostic(1, &format!("xctest_runner.stage {stage}")),
+    )
+    .await?;
+    Ok(found.map(|(bundle_id, app_path, container_path, executable_name)| ResolvedRunnerApp {
+        bundle_id,
+        app_path,
+        container_path,
+        executable_name,
+    }))
 }
 
 async fn run_xctest_runner_session(
@@ -959,101 +1219,154 @@ async fn run_xctest_runner_session(
     let default_executable = format!("{test_bundle_name}-Runner");
 
     let mut resolved: Option<ResolvedRunnerApp> = None;
-    let mut app_service_err: Option<String> = None;
+    let mut lookup_err: Option<String> = None;
 
-    if let Some(app_svc_port) = handshake
-        .services
-        .get("com.apple.coredevice.appservice")
-        .map(|s| s.port)
+    // Primary path on iOS 17+/27: DVT ApplicationListingClient over dtservicehub.
+    // On iOS 27.4, CoreDevice AppService `listapps` over RemoteXPC stalls indefinitely,
+    // whereas DVT ApplicationListingClient resolves BundlePath + Container + Executable reliably.
+    match resolve_runner_via_dvt_listing(
+        adapter.clone(),
+        handshake.clone(),
+        runner_bundle_id.clone(),
+        alt_with_suffix.clone(),
+        default_executable.clone(),
+    )
+    .await
     {
-        match adapter.connect(app_svc_port).await {
-            Ok(app_stream) => match idevice::core_device::AppServiceClient::new(app_stream).await {
-                Ok(mut app_service) => match app_service.list_apps(false, true, true, false, false).await {
-                    Ok(apps) => {
-                        if let Some(entry) = apps.iter().find(|a| {
-                            a.bundle_identifier == runner_bundle_id
-                                || a.bundle_identifier == alt_with_suffix
-                        }) {
-                            let clean_path = entry
-                                .path
-                                .strip_prefix("file://")
-                                .unwrap_or(&entry.path)
-                                .trim_end_matches('/')
-                                .to_owned();
-                            resolved = Some(ResolvedRunnerApp {
-                                bundle_id: entry.bundle_identifier.clone(),
-                                app_path: clean_path,
-                                container_path: String::new(),
-                                executable_name: default_executable.clone(),
-                            });
-                        } else {
-                            crate::emit_diagnostic(
-                                2,
-                                &format!(
-                                    "xctest_runner=appservice_miss bundle_id={runner_bundle_id} alt={alt_with_suffix} installed_count={}",
-                                    apps.len()
-                                ),
-                            );
+        Ok(Some(app)) => {
+            crate::emit_diagnostic(
+                1,
+                &format!(
+                    "xctest_runner=dvt_listing_resolved bundle_id={} path={} container={}",
+                    app.bundle_id, app.app_path, app.container_path
+                ),
+            );
+            resolved = Some(app);
+        }
+        Ok(None) => {
+            crate::emit_diagnostic(
+                2,
+                &format!("xctest_runner=dvt_listing_miss bundle_id={runner_bundle_id} alt={alt_with_suffix}"),
+            );
+        }
+        Err(dvt_err) => {
+            let msg = format!("{dvt_err:?}");
+            crate::emit_diagnostic(2, &format!("xctest_runner=dvt_listing_failed err={msg}"));
+            lookup_err = Some(msg);
+        }
+    }
+
+    // Secondary fallback: CoreDevice AppService `list_developer_apps` (bounded timeout).
+    if resolved.is_none() {
+        if let Some(app_svc_port) = handshake
+            .services
+            .get("com.apple.coredevice.appservice")
+            .map(|s| s.port)
+        {
+            crate::emit_diagnostic(1, &format!("xctest_runner.stage appservice_connect port={app_svc_port}"));
+            match tokio::time::timeout(Duration::from_secs(4), adapter.connect(app_svc_port)).await {
+                Ok(Ok(app_stream)) => {
+                    crate::emit_diagnostic(1, "xctest_runner.stage appservice_handshake");
+                    match tokio::time::timeout(
+                        Duration::from_secs(4),
+                        idevice::core_device::AppServiceClient::new(app_stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(mut app_service)) => {
+                            crate::emit_diagnostic(1, "xctest_runner.stage appservice_list_apps");
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                app_service.list_developer_apps(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(apps)) => {
+                                    if let Some(entry) = apps.iter().find(|a| {
+                                        a.bundle_identifier == runner_bundle_id
+                                            || a.bundle_identifier == alt_with_suffix
+                                    }) {
+                                        if let Some(clean_path) = entry.resolved_path() {
+                                            let container = entry
+                                                .data_container_path
+                                                .as_deref()
+                                                .unwrap_or("")
+                                                .trim_end_matches('/')
+                                                .to_owned();
+                                            crate::emit_diagnostic(
+                                                1,
+                                                &format!(
+                                                    "xctest_runner=appservice_resolved bundle_id={} path={} container={} dev_apps={}",
+                                                    entry.bundle_identifier, clean_path, container, apps.len()
+                                                ),
+                                            );
+                                            resolved = Some(ResolvedRunnerApp {
+                                                bundle_id: entry.bundle_identifier.clone(),
+                                                app_path: clean_path,
+                                                container_path: container,
+                                                executable_name: default_executable.clone(),
+                                            });
+                                        }
+                                    } else {
+                                        crate::emit_diagnostic(
+                                            2,
+                                            &format!(
+                                                "xctest_runner=appservice_miss bundle_id={runner_bundle_id} alt={alt_with_suffix} dev_apps={}",
+                                                apps.len()
+                                            ),
+                                        );
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    let msg = format!("{err:?}");
+                                    crate::emit_diagnostic(3, &format!("xctest_runner=list_apps_failed err={msg}"));
+                                    lookup_err.get_or_insert(msg);
+                                }
+                                Err(_) => {
+                                    let msg = "appservice_list_apps_timeout_5s".to_owned();
+                                    crate::emit_diagnostic(3, &format!("xctest_runner=list_apps_failed err={msg}"));
+                                    lookup_err.get_or_insert(msg);
+                                }
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            let msg = format!("{err:?}");
+                            crate::emit_diagnostic(3, &format!("xctest_runner=appservice_init_failed err={msg}"));
+                            lookup_err.get_or_insert(msg);
+                        }
+                        Err(_) => {
+                            let msg = "appservice_handshake_timeout_4s".to_owned();
+                            crate::emit_diagnostic(3, &format!("xctest_runner=appservice_init_failed err={msg}"));
+                            lookup_err.get_or_insert(msg);
                         }
                     }
-                    Err(err) => {
-                        let msg = format!("{err:?}");
-                        crate::emit_diagnostic(3, &format!("xctest_runner=list_apps_failed err={msg}"));
-                        app_service_err = Some(msg);
-                    }
-                },
-                Err(err) => {
-                    let msg = format!("{err:?}");
-                    crate::emit_diagnostic(3, &format!("xctest_runner=appservice_init_failed err={msg}"));
-                    app_service_err = Some(msg);
                 }
-            },
-            Err(err) => {
-                let msg = format!("{err:?}");
-                crate::emit_diagnostic(3, &format!("xctest_runner=appservice_connect_failed err={msg}"));
-                app_service_err = Some(msg);
+                Ok(Err(err)) => {
+                    let msg = format!("{err:?}");
+                    crate::emit_diagnostic(3, &format!("xctest_runner=appservice_connect_failed err={msg}"));
+                    lookup_err.get_or_insert(msg);
+                }
+                Err(_) => {
+                    let msg = "appservice_connect_timeout_4s".to_owned();
+                    crate::emit_diagnostic(3, &format!("xctest_runner=appservice_connect_failed err={msg}"));
+                    lookup_err.get_or_insert(msg);
+                }
             }
+        } else {
+            crate::emit_diagnostic(2, "xctest_runner=appservice_not_in_rsd");
         }
-    } else {
-        crate::emit_diagnostic(2, "xctest_runner=appservice_not_in_rsd");
     }
 
     if resolved.is_none() {
-        crate::emit_diagnostic(1, "xctest_runner=trying_dvt_app_listing_fallback");
-        match resolve_runner_via_dvt_listing(
-            adapter.clone(),
-            handshake.clone(),
-            runner_bundle_id.clone(),
-            alt_with_suffix.clone(),
-            default_executable.clone(),
-        )
-        .await
-        {
-            Ok(Some(app)) => {
-                crate::emit_diagnostic(
-                    1,
-                    &format!("xctest_runner=dvt_listing_resolved bundle_id={} path={}", app.bundle_id, app.app_path),
-                );
-                resolved = Some(app);
-            }
-            Ok(None) => {
-                if let Some(err) = app_service_err {
-                    crate::emit_diagnostic(3, &format!("xctest_runner=failed reason=list_apps_failed:{err}"));
-                } else {
-                    crate::emit_diagnostic(
-                        3,
-                        &format!("xctest_runner=not_installed bundle_id={runner_bundle_id} alt={alt_with_suffix}"),
-                    );
-                }
-                return;
-            }
-            Err(dvt_err) => {
-                crate::emit_diagnostic(3, &format!("xctest_runner=dvt_listing_failed err={dvt_err:?}"));
-                let reason = app_service_err.unwrap_or_else(|| format!("{dvt_err:?}"));
-                crate::emit_diagnostic(3, &format!("xctest_runner=failed reason=app_lookup_failed:{reason}"));
-                return;
-            }
+        if let Some(reason) = lookup_err {
+            crate::emit_diagnostic(3, &format!("xctest_runner=failed reason=app_lookup_failed:{reason}"));
+        } else {
+            crate::emit_diagnostic(
+                3,
+                &format!("xctest_runner=not_installed bundle_id={runner_bundle_id} alt={alt_with_suffix}"),
+            );
         }
+        return;
     }
 
     let Some(entry) = resolved else {

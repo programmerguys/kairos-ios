@@ -63,6 +63,8 @@ private enum DeviceHubFFIDiagnosticsBridge {
         var sawNotInstalled = false
         var failureSummary: String?
         var failureDetail: String?
+        var lastStage: String?
+        var lastStageDetail: String?
     }
 
     private static let runnerStateLock = OSAllocatedUnfairLock(initialState: RunnerDiagnosticsState())
@@ -75,8 +77,26 @@ private enum DeviceHubFFIDiagnosticsBridge {
         runnerStateLock.withLock { $0.failureSummary }
     }
 
+    static var lastRunnerStage: String? {
+        runnerStateLock.withLock { $0.lastStage }
+    }
+
     static var lastRunnerFailureDetail: String? {
-        runnerStateLock.withLock { $0.failureDetail }
+        runnerStateLock.withLock { state in
+            if let detail = state.failureDetail, !detail.isEmpty {
+                if let stage = state.lastStage, !stage.isEmpty, !detail.contains("stage=") {
+                    return "stage=\(stage) | \(detail)"
+                }
+                return detail
+            }
+            if let stage = state.lastStage, !stage.isEmpty {
+                if let stageDetail = state.lastStageDetail, !stageDetail.isEmpty, stageDetail != stage {
+                    return "stage=\(stage) | \(stageDetail)"
+                }
+                return "stage=\(stage)"
+            }
+            return nil
+        }
     }
 
     static func resetRunnerDiagnostics() {
@@ -84,7 +104,35 @@ private enum DeviceHubFFIDiagnosticsBridge {
             $0.sawNotInstalled = false
             $0.failureSummary = nil
             $0.failureDetail = nil
+            $0.lastStage = nil
+            $0.lastStageDetail = nil
         }
+    }
+
+    private static func extractRunnerStage(_ message: String) -> (stage: String, detail: String)? {
+        if let range = message.range(of: "xctest_runner.stage ") {
+            let tail = message[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty {
+                let name = tail.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? tail
+                return (name, tail)
+            }
+        }
+        if message.hasPrefix("xctest_runner=starting") {
+            return ("starting", message)
+        }
+        if message.hasPrefix("xctest_runner=launching") {
+            return ("launching", message)
+        }
+        if message.hasPrefix("xctest_runner=capabilities_ready") {
+            return ("capabilities_ready", message)
+        }
+        if message.hasPrefix("xctest_runner=plan_started") {
+            return ("plan_started", message)
+        }
+        if message.hasPrefix("xctest_runner=case_started") {
+            return ("case_started", message)
+        }
+        return nil
     }
 
     private static func classifyRunnerFailure(_ message: String) -> (summary: String, detail: String)? {
@@ -137,6 +185,12 @@ private enum DeviceHubFFIDiagnosticsBridge {
         dh_set_diagnostic_callback { level, cMessage in
             guard let cMessage else { return }
             let message = String(cString: cMessage)
+            if let stageInfo = extractRunnerStage(message) {
+                runnerStateLock.withLock {
+                    $0.lastStage = stageInfo.stage
+                    $0.lastStageDetail = stageInfo.detail
+                }
+            }
             if message.contains("xctest_runner=not_installed") {
                 runnerStateLock.withLock {
                     $0.sawNotInstalled = true
@@ -145,7 +199,8 @@ private enum DeviceHubFFIDiagnosticsBridge {
             } else if let classified = classifyRunnerFailure(message) {
                 runnerStateLock.withLock {
                     if $0.failureSummary == nil {
-                        $0.failureSummary = classified.summary
+                        let stageSuffix = $0.lastStage.map { " [stage=\($0)]" } ?? ""
+                        $0.failureSummary = classified.summary + stageSuffix
                         $0.failureDetail = classified.detail
                     }
                 }
@@ -357,6 +412,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
                 },
                 isNotInstalled: { DeviceHubFFIDiagnosticsBridge.sawRunnerNotInstalled },
                 failureReason: { DeviceHubFFIDiagnosticsBridge.lastRunnerFailureSummary },
+                currentStage: { DeviceHubFFIDiagnosticsBridge.lastRunnerStage },
                 pollInterval: .milliseconds(300),
                 maxAttempts: 100,
                 onState: { [weak self] newState in

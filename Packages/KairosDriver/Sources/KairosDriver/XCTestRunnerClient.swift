@@ -231,6 +231,7 @@ public enum XCTestRunnerBootstrapper {
         launch: @Sendable () -> Int32,
         isNotInstalled: @Sendable () -> Bool = { false },
         failureReason: @Sendable () -> String? = { nil },
+        currentStage: @Sendable () -> String? = { nil },
         pollInterval: Duration = .milliseconds(300),
         maxAttempts: Int = 50,
         sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
@@ -274,7 +275,9 @@ public enum XCTestRunnerBootstrapper {
             onState(.failed(reason))
             throw XCTestRunnerError.launchFailure(reason)
         }
-        onState(.failed("启动超时"))
+        let stuckStage = currentStage()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let timeoutSummary = stuckStage.isEmpty ? "启动超时" : "启动超时（卡在 stage=\(stuckStage)）"
+        onState(.failed(timeoutSummary))
         throw XCTestRunnerError.launchTimedOut
     }
 }
