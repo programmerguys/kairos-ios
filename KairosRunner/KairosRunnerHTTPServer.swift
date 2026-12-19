@@ -1,13 +1,13 @@
 import Foundation
 import Network
-import ObjectiveC
-import os
 import UIKit
 import XCTest
 
 /// Lightweight native HTTP/1.1 JSON server powered by `Network.framework` (`NWListener`).
-/// Runs inside `KairosRunner-Runner.app` on `127.0.0.1:8789` (or `KAIROS_RUNNER_PORT`) and
-/// executes touch, gesture, Unicode/Chinese text, key, and Home actions via XCTest / testmanagerd.
+/// Runs ONLY inside an active `KairosRunnerTests` (`XCTestCase`) session on `127.0.0.1:8789`
+/// (or `KAIROS_RUNNER_PORT`) and executes touch, gesture, Unicode/Chinese text, key, and Home
+/// actions on the active display (`LCD` / unfolded `LCD-1`) via `XCTRunnerDaemonSession` and
+/// `XCUIApplication(bundleIdentifier: "com.apple.springboard")`.
 final class KairosRunnerHTTPServer: @unchecked Sendable {
     struct Request: Sendable {
         let method: String
@@ -30,17 +30,40 @@ final class KairosRunnerHTTPServer: @unchecked Sendable {
         }
     }
 
+    private struct ActiveDisplayGeometry {
+        let displayID: UInt64
+        let width: Double
+        let height: Double
+        let interfaceOrientation: Int
+        let deviceOrientation: Int
+        let capturedAt: CFAbsoluteTime
+    }
+
     private let port: UInt16
+    private let xctestSessionActive: Bool
     private let queue = DispatchQueue(label: "io.haipro.kairos.runner.http", qos: .userInteractive)
     private var listener: NWListener?
     private let onShutdown: @Sendable () -> Void
+    private var cachedGeometry: ActiveDisplayGeometry?
 
-    init(port: UInt16 = 8789, onShutdown: @escaping @Sendable () -> Void) {
+    init(
+        port: UInt16 = 8789,
+        xctestSessionActive: Bool = false,
+        onShutdown: @escaping @Sendable () -> Void
+    ) {
         self.port = port
+        self.xctestSessionActive = xctestSessionActive
         self.onShutdown = onShutdown
     }
 
     func start() throws {
+        guard xctestSessionActive else {
+            throw NSError(
+                domain: "KairosRunner",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "Refusing to bind port \(port) outside an active XCTestCase session"]
+            )
+        }
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw NSError(domain: "KairosRunner", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid port \(port)"])
         }
@@ -92,9 +115,15 @@ final class KairosRunnerHTTPServer: @unchecked Sendable {
                 accumulated.append(data)
             }
             if let request = Self.parseHTTPRequest(accumulated) {
-                Task { @MainActor in
-                    let response = await self.dispatch(request)
-                    self.send(response, on: connection)
+                // Always execute XCTest / XCUIAutomation calls directly on the main thread's
+                // active XCTWaiter RunLoop (never on a background NWConnection queue).
+                DispatchQueue.main.async {
+                    let response = MainActor.assumeIsolated {
+                        self.dispatchOnMainRunLoop(request)
+                    }
+                    self.queue.async {
+                        self.send(response, on: connection)
+                    }
                 }
                 return
             }
@@ -162,10 +191,10 @@ final class KairosRunnerHTTPServer: @unchecked Sendable {
         return Request(method: method, path: path, body: body)
     }
 
-    // MARK: - MainActor Action Dispatch
+    // MARK: - Main-Thread XCTest RunLoop Action Dispatch
 
     @MainActor
-    private func dispatch(_ request: Request) async -> Response {
+    private func dispatchOnMainRunLoop(_ request: Request) -> Response {
         switch (request.method, request.path) {
         case ("GET", "/health"):
             return handleHealth()
@@ -178,12 +207,11 @@ final class KairosRunnerHTTPServer: @unchecked Sendable {
         case ("POST", "/drag"):
             return handleDrag(request.body)
         case ("POST", "/type"):
-            return await handleType(request.body)
+            return handleType(request.body)
         case ("POST", "/key"):
-            return await handleKey(request.body)
+            return handleKey(request.body)
         case ("POST", "/home"):
-            XCUIDevice.shared.press(.home)
-            return .json(object: ["ok": true])
+            return handleHome()
         case ("POST", "/shutdown"):
             onShutdown()
             return .json(object: ["ok": true])
@@ -199,39 +227,130 @@ final class KairosRunnerHTTPServer: @unchecked Sendable {
     }
 
     @MainActor
-    private func clampedNormalized(_ value: Double) -> CGFloat {
-        CGFloat(min(1.0, max(0.0, value)))
+    private func clampedNormalized(_ value: Double) -> Double {
+        guard value.isFinite else { return 0.5 }
+        return min(1.0, max(0.0, value))
     }
 
     @MainActor
-    private var rootElement: XCUIApplication {
+    private var springboard: XCUIApplication {
         XCUIApplication(bundleIdentifier: "com.apple.springboard")
     }
 
+    /// Resolves the true active display geometry (`XCUIScreen.main`), accurately tracking
+    /// iPhone Duo fold/unfold (`LCD` displayID=1 vs `LCD-1` displayID=2) and display orientation.
+    /// Never uses `springboard.frame` as primary because on unfolded Duo it returns the folded outer frame.
     @MainActor
-    private func coordinate(nx: Double, ny: Double) -> XCUICoordinate {
-        rootElement.coordinate(withNormalizedOffset: CGVector(dx: clampedNormalized(nx), dy: clampedNormalized(ny)))
+    private func resolveActiveDisplayGeometry(forceRefresh: Bool = false) -> ActiveDisplayGeometry {
+        let now = CFAbsoluteTimeGetCurrent()
+        let screen = XCUIScreen.main
+        let currentDisplayID = KairosXCTestBridge.displayID(for: screen)
+        if !forceRefresh,
+           let cached = cachedGeometry,
+           cached.displayID == currentDisplayID,
+           (now - cached.capturedAt) < 0.35 {
+            return cached
+        }
+
+        let shotSize = screen.screenshot().image.size
+        let width: Double
+        let height: Double
+        if shotSize.width > 0 && shotSize.height > 0 {
+            width = Double(shotSize.width)
+            height = Double(shotSize.height)
+        } else {
+            let sbFrame = springboard.frame
+            width = sbFrame.width > 0 ? Double(sbFrame.width) : 393.0
+            height = sbFrame.height > 0 ? Double(sbFrame.height) : 852.0
+        }
+
+        let ifaceOri = KairosXCTestBridge.currentInterfaceOrientation(withTimeout: 0.8)
+        let devOri = XCUIDevice.shared.orientation.rawValue
+        let geometry = ActiveDisplayGeometry(
+            displayID: currentDisplayID,
+            width: width,
+            height: height,
+            interfaceOrientation: ifaceOri,
+            deviceOrientation: devOri,
+            capturedAt: now
+        )
+        cachedGeometry = geometry
+        return geometry
+    }
+
+    @MainActor
+    private func pointInActiveDisplay(nx: Double, ny: Double, geometry: ActiveDisplayGeometry) -> CGPoint {
+        CGPoint(
+            x: clampedNormalized(nx) * geometry.width,
+            y: clampedNormalized(ny) * geometry.height
+        )
+    }
+
+    @MainActor
+    private func fallbackCoordinate(for point: CGPoint) -> XCUICoordinate {
+        springboard
+            .coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+            .withOffset(CGVector(dx: point.x, dy: point.y))
     }
 
     @MainActor
     private func handleHealth() -> Response {
-        let springboardFrame = rootElement.frame
-        let width: Double
-        let height: Double
-        if springboardFrame.width > 0 && springboardFrame.height > 0 {
-            width = Double(springboardFrame.width)
-            height = Double(springboardFrame.height)
-        } else {
-            let size = XCUIScreen.main.screenshot().image.size
-            width = Double(size.width)
-            height = Double(size.height)
+        let daemonActive = KairosXCTestBridge.isDaemonSessionActive()
+        let active = xctestSessionActive && daemonActive
+        guard active else {
+            return .json(
+                503,
+                reason: "Service Unavailable",
+                object: [
+                    "ok": false,
+                    "xctestActive": false,
+                    "daemonActive": daemonActive,
+                    "pid": ProcessInfo.processInfo.processIdentifier,
+                    "error": "xctest_session_inactive"
+                ]
+            )
         }
-        let orientation = XCUIDevice.shared.orientation.rawValue
+
+        let geometry = resolveActiveDisplayGeometry(forceRefresh: true)
         return .json(object: [
             "ok": true,
-            "width": width,
-            "height": height,
-            "orientation": orientation
+            "xctestActive": true,
+            "daemonActive": daemonActive,
+            "pid": ProcessInfo.processInfo.processIdentifier,
+            "displayID": geometry.displayID,
+            "interfaceOrientation": geometry.interfaceOrientation,
+            "width": geometry.width,
+            "height": geometry.height,
+            "orientation": geometry.deviceOrientation
+        ])
+    }
+
+    /// Returns to the iOS Home Screen reliably on iOS 27.4 physical devices (including iPhone Duo).
+    /// On iOS 27.4 physical iPhone Duo, `XCUIDevice.shared.press(.home)` stalls ~5.5s and is ignored,
+    /// whereas `XCUIApplication(bundleIdentifier: "com.apple.springboard").activate()` reliably returns
+    /// to the Home Screen via FrontBoard/SpringBoard.
+    @MainActor
+    private func handleHome() -> Response {
+        guard xctestSessionActive && KairosXCTestBridge.isDaemonSessionActive() else {
+            return .error(503, reason: "Service Unavailable", message: "xctest_session_inactive")
+        }
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        let geometry = resolveActiveDisplayGeometry(forceRefresh: false)
+
+        let sb = springboard
+        sb.activate()
+        cachedGeometry = nil
+
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded())
+        let sbState = sb.state.rawValue
+        NSLog("[KairosRunner] /home via springboard.activate() elapsed=%dms displayID=%llu sbState=%lu",
+              elapsedMs, geometry.displayID, sbState)
+        return .json(object: [
+            "ok": true,
+            "method": "springboard_activate",
+            "elapsedMs": elapsedMs,
+            "displayID": geometry.displayID,
+            "springboardState": sbState
         ])
     }
 
@@ -242,8 +361,31 @@ final class KairosRunnerHTTPServer: @unchecked Sendable {
               let ny = (json["ny"] as? NSNumber)?.doubleValue else {
             return .error(400, message: "missing_nx_ny")
         }
-        coordinate(nx: nx, ny: ny).tap()
-        return .json(object: ["ok": true])
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        let geometry = resolveActiveDisplayGeometry()
+        let point = pointInActiveDisplay(nx: nx, ny: ny, geometry: geometry)
+
+        if let err = KairosXCTestBridge.synthesizeTap(
+            at: point,
+            displayID: geometry.displayID,
+            interfaceOrientation: geometry.interfaceOrientation,
+            holdDuration: 0.05,
+            timeout: 5.0
+        ) {
+            if err.hasPrefix("missing_") {
+                fallbackCoordinate(for: point).tap()
+            } else {
+                NSLog("[KairosRunner] /tap failed: %@", err)
+                return .error(500, reason: "Internal Server Error", message: err)
+            }
+        }
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded())
+        return .json(object: [
+            "ok": true,
+            "method": "synthesized_event",
+            "elapsedMs": elapsedMs,
+            "displayID": geometry.displayID
+        ])
     }
 
     @MainActor
@@ -253,8 +395,30 @@ final class KairosRunnerHTTPServer: @unchecked Sendable {
               let ny = (json["ny"] as? NSNumber)?.doubleValue else {
             return .error(400, message: "missing_nx_ny")
         }
-        coordinate(nx: nx, ny: ny).doubleTap()
-        return .json(object: ["ok": true])
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        let geometry = resolveActiveDisplayGeometry()
+        let point = pointInActiveDisplay(nx: nx, ny: ny, geometry: geometry)
+
+        if let err = KairosXCTestBridge.synthesizeDoubleTap(
+            at: point,
+            displayID: geometry.displayID,
+            interfaceOrientation: geometry.interfaceOrientation,
+            timeout: 5.0
+        ) {
+            if err.hasPrefix("missing_") {
+                fallbackCoordinate(for: point).doubleTap()
+            } else {
+                NSLog("[KairosRunner] /doubleTap failed: %@", err)
+                return .error(500, reason: "Internal Server Error", message: err)
+            }
+        }
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded())
+        return .json(object: [
+            "ok": true,
+            "method": "synthesized_event",
+            "elapsedMs": elapsedMs,
+            "displayID": geometry.displayID
+        ])
     }
 
     @MainActor
@@ -266,8 +430,31 @@ final class KairosRunnerHTTPServer: @unchecked Sendable {
         }
         let rawDuration = (json["duration"] as? NSNumber)?.doubleValue ?? 0.8
         let duration = min(5.0, max(0.15, rawDuration))
-        coordinate(nx: nx, ny: ny).press(forDuration: duration)
-        return .json(object: ["ok": true])
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        let geometry = resolveActiveDisplayGeometry()
+        let point = pointInActiveDisplay(nx: nx, ny: ny, geometry: geometry)
+
+        if let err = KairosXCTestBridge.synthesizeTap(
+            at: point,
+            displayID: geometry.displayID,
+            interfaceOrientation: geometry.interfaceOrientation,
+            holdDuration: duration,
+            timeout: max(6.0, duration + 3.0)
+        ) {
+            if err.hasPrefix("missing_") {
+                fallbackCoordinate(for: point).press(forDuration: duration)
+            } else {
+                NSLog("[KairosRunner] /longPress failed: %@", err)
+                return .error(500, reason: "Internal Server Error", message: err)
+            }
+        }
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded())
+        return .json(object: [
+            "ok": true,
+            "method": "synthesized_event",
+            "elapsedMs": elapsedMs,
+            "displayID": geometry.displayID
+        ])
     }
 
     @MainActor
@@ -281,25 +468,47 @@ final class KairosRunnerHTTPServer: @unchecked Sendable {
         }
         let rawDuration = (json["duration"] as? NSNumber)?.doubleValue ?? 0.35
         let duration = min(3.0, max(0.05, rawDuration))
-        let start = coordinate(nx: fromX, ny: fromY)
-        let end = coordinate(nx: toX, ny: toY)
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        let geometry = resolveActiveDisplayGeometry()
+        let start = pointInActiveDisplay(nx: fromX, ny: fromY, geometry: geometry)
+        let end = pointInActiveDisplay(nx: toX, ny: toY, geometry: geometry)
 
-        let frame = rootElement.frame
-        let screenW = frame.width > 0 ? frame.width : 400
-        let screenH = frame.height > 0 ? frame.height : 850
-        let distPoints = hypot((CGFloat(toX - fromX)) * screenW, (CGFloat(toY - fromY)) * screenH)
-        let pointsPerSecond = max(120.0, min(3500.0, Double(distPoints) / duration))
-        start.press(
-            forDuration: 0.03,
-            thenDragTo: end,
-            withVelocity: XCUIGestureVelocity(rawValue: CGFloat(pointsPerSecond)),
-            thenHoldForDuration: 0.0
-        )
-        return .json(object: ["ok": true])
+        if let err = KairosXCTestBridge.synthesizeDrag(
+            from: start,
+            to: end,
+            displayID: geometry.displayID,
+            interfaceOrientation: geometry.interfaceOrientation,
+            holdDuration: 0.03,
+            dragDuration: duration,
+            timeout: max(6.0, duration + 3.0)
+        ) {
+            if err.hasPrefix("missing_") {
+                let startCoord = fallbackCoordinate(for: start)
+                let endCoord = fallbackCoordinate(for: end)
+                let distPoints = hypot(end.x - start.x, end.y - start.y)
+                let pointsPerSecond = max(120.0, min(3500.0, Double(distPoints) / duration))
+                startCoord.press(
+                    forDuration: 0.03,
+                    thenDragTo: endCoord,
+                    withVelocity: XCUIGestureVelocity(rawValue: CGFloat(pointsPerSecond)),
+                    thenHoldForDuration: 0.0
+                )
+            } else {
+                NSLog("[KairosRunner] /drag failed: %@", err)
+                return .error(500, reason: "Internal Server Error", message: err)
+            }
+        }
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded())
+        return .json(object: [
+            "ok": true,
+            "method": "synthesized_event",
+            "elapsedMs": elapsedMs,
+            "displayID": geometry.displayID
+        ])
     }
 
     @MainActor
-    private func handleType(_ body: Data) async -> Response {
+    private func handleType(_ body: Data) -> Response {
         guard let json = decodeJSON(body),
               let text = json["text"] as? String else {
             return .error(400, message: "missing_text")
@@ -307,18 +516,34 @@ final class KairosRunnerHTTPServer: @unchecked Sendable {
         guard !text.isEmpty else {
             return .json(object: ["ok": true])
         }
-        if await sendStringViaDaemonProxy(text) {
-            return .json(object: ["ok": true, "method": "daemon_proxy"])
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        let geometry = resolveActiveDisplayGeometry()
+
+        if KairosXCTestBridge.synthesizeText(
+            text,
+            displayID: geometry.displayID,
+            interfaceOrientation: geometry.interfaceOrientation,
+            typingSpeed: 60,
+            timeout: 8.0
+        ) == nil {
+            let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded())
+            return .json(object: ["ok": true, "method": "synthesized_text", "elapsedMs": elapsedMs])
+        }
+        if KairosXCTestBridge.sendString(viaDaemonProxy: text, frequency: 60, timeout: 8.0) == nil {
+            let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded())
+            return .json(object: ["ok": true, "method": "daemon_proxy", "elapsedMs": elapsedMs])
         }
         if typeIntoSpringboardFocusedElement(text) {
-            return .json(object: ["ok": true, "method": "springboard_type"])
+            let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded())
+            return .json(object: ["ok": true, "method": "springboard_type", "elapsedMs": elapsedMs])
         }
         UIPasteboard.general.string = text
-        return .json(object: ["ok": true, "method": "pasteboard_fallback"])
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded())
+        return .json(object: ["ok": true, "method": "pasteboard_fallback", "elapsedMs": elapsedMs])
     }
 
     @MainActor
-    private func handleKey(_ body: Data) async -> Response {
+    private func handleKey(_ body: Data) -> Response {
         guard let json = decodeJSON(body),
               let rawKey = (json["key"] as? String)?.lowercased() else {
             return .error(400, message: "missing_key")
@@ -347,84 +572,44 @@ final class KairosRunnerHTTPServer: @unchecked Sendable {
             return .error(400, message: "unsupported_key: \(rawKey)")
         }
 
-        if await sendStringViaDaemonProxy(mapped) {
-            return .json(object: ["ok": true, "method": "daemon_proxy"])
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        let geometry = resolveActiveDisplayGeometry()
+
+        if KairosXCTestBridge.synthesizeText(
+            mapped,
+            displayID: geometry.displayID,
+            interfaceOrientation: geometry.interfaceOrientation,
+            typingSpeed: 60,
+            timeout: 5.0
+        ) == nil {
+            let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded())
+            return .json(object: ["ok": true, "method": "synthesized_text", "elapsedMs": elapsedMs])
+        }
+        if KairosXCTestBridge.sendString(viaDaemonProxy: mapped, frequency: 60, timeout: 5.0) == nil {
+            let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded())
+            return .json(object: ["ok": true, "method": "daemon_proxy", "elapsedMs": elapsedMs])
         }
         if typeIntoSpringboardFocusedElement(mapped) {
-            return .json(object: ["ok": true, "method": "springboard_type"])
+            let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0).rounded())
+            return .json(object: ["ok": true, "method": "springboard_type", "elapsedMs": elapsedMs])
         }
         return .error(500, reason: "Internal Server Error", message: "key_injection_unavailable")
     }
 
-    // MARK: - Native Unicode / Chinese Typing via XCTRunnerDaemonSession
-
-    @MainActor
-    private func sendStringViaDaemonProxy(_ text: String, frequency: UInt = 60) async -> Bool {
-        guard let sessionClass = NSClassFromString("XCTRunnerDaemonSession") as? NSObject.Type else {
-            return false
-        }
-        let sharedSel = NSSelectorFromString("sharedSession")
-        guard sessionClass.responds(to: sharedSel),
-              let sessionObj = sessionClass.perform(sharedSel)?.takeUnretainedValue() as? NSObject else {
-            return false
-        }
-        let proxySel = NSSelectorFromString("daemonProxy")
-        guard sessionObj.responds(to: proxySel),
-              let proxyObj = sessionObj.perform(proxySel)?.takeUnretainedValue() as? NSObject else {
-            return false
-        }
-        let sendSel = NSSelectorFromString("_XCT_sendString:maximumFrequency:completion:")
-        guard proxyObj.responds(to: sendSel) else {
-            return false
-        }
-
-        typealias SendStringIMP = @convention(c) (
-            AnyObject,
-            Selector,
-            NSString,
-            UInt,
-            @convention(block) (NSError?) -> Void
-        ) -> Void
-
-        guard let method = class_getInstanceMethod(type(of: proxyObj), sendSel) else {
-            return false
-        }
-        let imp = method_getImplementation(method)
-        let fn = unsafeBitCast(imp, to: SendStringIMP.self)
-
-        return await withCheckedContinuation { continuation in
-            let resumed = OSAllocatedUnfairLock(initialState: false)
-            fn(proxyObj, sendSel, text as NSString, frequency) { error in
-                let shouldResume = resumed.withLock { already -> Bool in
-                    if already { return false }
-                    already = true
-                    return true
-                }
-                guard shouldResume else { return }
-                if let error {
-                    NSLog("[KairosRunner] _XCT_sendString error: %@", error.localizedDescription)
-                    continuation.resume(returning: false)
-                } else {
-                    continuation.resume(returning: true)
-                }
-            }
-        }
-    }
-
     @MainActor
     private func typeIntoSpringboardFocusedElement(_ text: String) -> Bool {
-        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let searchField = springboard.searchFields.firstMatch
+        let sb = springboard
+        let searchField = sb.searchFields.firstMatch
         if searchField.exists && searchField.isHittable {
             searchField.typeText(text)
             return true
         }
-        let textField = springboard.textFields.firstMatch
+        let textField = sb.textFields.firstMatch
         if textField.exists && textField.isHittable {
             textField.typeText(text)
             return true
         }
-        let textView = springboard.textViews.firstMatch
+        let textView = sb.textViews.firstMatch
         if textView.exists && textView.isHittable {
             textView.typeText(text)
             return true

@@ -28,14 +28,46 @@ struct XCTestRunnerClientTests {
         HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
     }
 
-    @Test("health decodes width, height, and orientation")
+    @Test("health decodes xctestActive, displayID, pid, width, height, and orientation")
     func healthDecodes() async throws {
         let client = XCTestRunnerClient { req in
-            let body = Data(#"{"ok":true,"width":430,"height":932,"orientation":1}"#.utf8)
+            let body = Data(#"{"ok":true,"xctestActive":true,"pid":7790,"displayID":2,"interfaceOrientation":4,"width":950.67,"height":668.67,"orientation":3}"#.utf8)
             return (body, makeResponse(url: req.url!))
         }
         let health = try await client.health()
-        #expect(health == XCTestRunnerHealth(ok: true, width: 430, height: 932, orientation: 1))
+        #expect(health == XCTestRunnerHealth(
+            ok: true,
+            xctestActive: true,
+            width: 950.67,
+            height: 668.67,
+            orientation: 3,
+            pid: 7790,
+            displayID: 2,
+            interfaceOrientation: 4
+        ))
+    }
+
+    @Test("health rejects zombie runner when xctestActive is false or missing")
+    func healthRejectsInactiveSession() async {
+        let clientFalse = XCTestRunnerClient { req in
+            let body = Data(#"{"ok":true,"xctestActive":false,"width":430,"height":932,"orientation":1}"#.utf8)
+            return (body, makeResponse(url: req.url!))
+        }
+        let clientMissing = XCTestRunnerClient { req in
+            let body = Data(#"{"ok":true,"width":430,"height":932,"orientation":1}"#.utf8)
+            return (body, makeResponse(url: req.url!))
+        }
+
+        for client in [clientFalse, clientMissing] {
+            do {
+                _ = try await client.health()
+                Issue.record("Expected xctest_session_inactive failure")
+            } catch let err as XCTestRunnerError {
+                #expect(err == .serverReportedFailure("xctest_session_inactive"))
+            } catch {
+                Issue.record("Unexpected error: \(error)")
+            }
+        }
     }
 
     @Test("tap, doubleTap, longPress, and drag clamp normalized coordinates")
@@ -43,7 +75,7 @@ struct XCTestRunnerClientTests {
         let recorder = Recorder()
         let client = XCTestRunnerClient { req in
             await recorder.record(req)
-            return (Data(#"{"ok":true}"#.utf8), makeResponse(url: req.url!))
+            return (Data(#"{"ok":true,"method":"synthesized_event","elapsedMs":42,"displayID":2}"#.utf8), makeResponse(url: req.url!))
         }
 
         try await client.tap(nx: -0.25, ny: 1.4)
@@ -71,18 +103,26 @@ struct XCTestRunnerClientTests {
         #expect((captured[3].json()?["toY"] as? Double) == 0.2)
     }
 
-    @Test("type sends native Chinese and Unicode text intact")
-    func chineseUnicodeType() async throws {
+    @Test("type, key, and home send payloads and return structured action receipts")
+    func chineseUnicodeTypeAndHome() async throws {
         let recorder = Recorder()
         let client = XCTestRunnerClient { req in
             await recorder.record(req)
-            return (Data(#"{"ok":true,"method":"daemon_proxy"}"#.utf8), makeResponse(url: req.url!))
+            if req.url?.path == "/home" {
+                return (Data(#"{"ok":true,"method":"springboard_activate","elapsedMs":315,"displayID":2,"springboardState":4}"#.utf8), makeResponse(url: req.url!))
+            }
+            return (Data(#"{"ok":true,"method":"synthesized_text","elapsedMs":85}"#.utf8), makeResponse(url: req.url!))
         }
 
         let sample = "你好，人马！打开微信给刘海发消息 🎉"
-        try await client.type(text: sample)
+        let typeReply = try await client.type(text: sample)
         try await client.key("return")
-        try await client.home()
+        let homeReply = try await client.home()
+
+        #expect(typeReply.method == "synthesized_text")
+        #expect(homeReply.method == "springboard_activate")
+        #expect(homeReply.elapsedMs == 315)
+        #expect(homeReply.displayID == 2)
 
         let captured = await recorder.all()
         #expect(captured.count == 3)
@@ -93,12 +133,12 @@ struct XCTestRunnerClientTests {
         #expect(captured[2].path == "/home")
     }
 
-    @Test("bootstrapper returns immediately when runner is already healthy")
+    @Test("bootstrapper returns immediately when runner is already healthy with xctestActive=true")
     func bootstrapAlreadyHealthy() async throws {
         let launchCount = LockedCounter()
         let states = LockedStates()
         let client = XCTestRunnerClient { req in
-            let body = Data(#"{"ok":true,"width":1000,"height":1400,"orientation":3}"#.utf8)
+            let body = Data(#"{"ok":true,"xctestActive":true,"width":1000,"height":1400,"orientation":3}"#.utf8)
             return (body, makeResponse(url: req.url!))
         }
 
@@ -110,8 +150,39 @@ struct XCTestRunnerClientTests {
         )
 
         #expect(health.width == 1000)
+        #expect(health.xctestActive)
         #expect(launchCount.value() == 0)
         #expect(states.all() == [.ready(width: 1000, height: 1400, orientation: 3)])
+    }
+
+    @Test("bootstrapper relaunches when initial health comes from a zombie shell without xctestActive")
+    func bootstrapReplacesZombieRunner() async throws {
+        let healthCalls = LockedCounter()
+        let launchCount = LockedCounter()
+        let states = LockedStates()
+        let client = XCTestRunnerClient { req in
+            let call = healthCalls.increment()
+            if call == 1 {
+                // Zombie shell on port 8789 without active XCTest session
+                let zombie = Data(#"{"ok":true,"xctestActive":false,"width":430,"height":932,"orientation":1}"#.utf8)
+                return (zombie, makeResponse(url: req.url!))
+            }
+            let body = Data(#"{"ok":true,"xctestActive":true,"width":950.67,"height":668.67,"orientation":3}"#.utf8)
+            return (body, makeResponse(url: req.url!))
+        }
+
+        let health = try await XCTestRunnerBootstrapper.ensureReady(
+            client: client,
+            launch: { launchCount.increment(); return 0 },
+            pollInterval: .milliseconds(1),
+            maxAttempts: 5,
+            sleep: { _ in },
+            onState: { states.append($0) }
+        )
+
+        #expect(health.xctestActive)
+        #expect(launchCount.value() == 1)
+        #expect(states.all() == [.launching, .ready(width: 950.67, height: 668.67, orientation: 3)])
     }
 
     @Test("bootstrapper launches runner and polls until healthy")
@@ -124,7 +195,7 @@ struct XCTestRunnerClientTests {
             if call < 3 {
                 throw URLError(.cannotConnectToHost)
             }
-            let body = Data(#"{"ok":true,"width":430,"height":932,"orientation":1}"#.utf8)
+            let body = Data(#"{"ok":true,"xctestActive":true,"width":430,"height":932,"orientation":1}"#.utf8)
             return (body, makeResponse(url: req.url!))
         }
 
@@ -138,6 +209,7 @@ struct XCTestRunnerClientTests {
         )
 
         #expect(health.ok)
+        #expect(health.xctestActive)
         #expect(launchCount.value() == 1)
         #expect(states.all() == [.launching, .ready(width: 430, height: 932, orientation: 1)])
     }

@@ -57,6 +57,8 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     @Published private(set) var isRefreshingChatGPTQuota = false
     @Published private(set) var geminiKeyStatus: GeminiKeyProbeStatus = .unconfigured
     @Published private(set) var phoneLink: KairosPhoneLinkStatus = .idle
+    @Published private(set) var isTestingRunnerHome = false
+    @Published private(set) var runnerHomeTestResult: String?
     @Published private(set) var diagnosticLogs: [KairosLogEntry] = []
 
     var diagnosticErrorCount: Int {
@@ -581,7 +583,33 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
     func retryRunnerLaunch() {
         guard let hub = deviceHub else { return }
         KairosLog.info(.device, source: "Coordinator", "User requested XCTest Runner relaunch")
+        runnerHomeTestResult = nil
         hub.retryRunnerLaunch()
+    }
+
+    func testRunnerHome() {
+        guard !isTestingRunnerHome else { return }
+        guard let hub = deviceHub else {
+            runnerHomeTestResult = "失败：设备驱动尚未连接"
+            return
+        }
+        isTestingRunnerHome = true
+        runnerHomeTestResult = "正在测试返回桌面…"
+        KairosLog.info(.device, source: "Coordinator", "User tapped one-tap Return Home test")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isTestingRunnerHome = false }
+            do {
+                let reply = try await hub.pressHomeWithResult()
+                let method = reply.method ?? "ok"
+                let msText = reply.elapsedMs.map { "\($0)ms" } ?? ""
+                let didText = reply.displayID.map { " · d\($0)" } ?? ""
+                let detail = [method, msText].filter { !$0.isEmpty }.joined(separator: " ") + didText
+                self.runnerHomeTestResult = "成功（\(detail)）"
+            } catch {
+                self.runnerHomeTestResult = "失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     private var isPhoneLinkConnectedOrBusy: Bool {

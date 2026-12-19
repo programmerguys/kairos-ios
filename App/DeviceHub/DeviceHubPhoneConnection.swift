@@ -387,8 +387,12 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
 
     @discardableResult
     func ensureRunnerReady() async throws -> XCTestRunnerHealth {
-        if case .ready(let w, let h, let o) = runnerState {
-            return XCTestRunnerHealth(ok: true, width: w, height: h, orientation: o)
+        if case .ready = runnerState, let liveHealth = try? await runnerClient.health(timeout: 0.6) {
+            return liveHealth
+        }
+        if case .ready = runnerState {
+            KairosLog.warn(.device, source: "XCTestRunner", "Cached ready runner failed live health probe; relaunching")
+            runnerState = .idle
         }
         if let existing = runnerBootstrapTask {
             return try await existing.value
@@ -401,7 +405,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
 
         let task = Task<XCTestRunnerHealth, Error> { @MainActor [weak self] in
             defer { self?.runnerBootstrapTask = nil }
-            return try await XCTestRunnerBootstrapper.ensureReady(
+            let health = try await XCTestRunnerBootstrapper.ensureReady(
                 client: client,
                 launch: {
                     bundleID.withCString { bPtr in
@@ -421,6 +425,14 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
                     }
                 }
             )
+            KairosLog.info(.device, source: "XCTestRunner", "Health verified", metadata: [
+                "xctestActive": "\(health.xctestActive)",
+                "pid": health.pid.map(String.init) ?? "-",
+                "displayID": health.displayID.map(String.init) ?? "-",
+                "size": String(format: "%.0fx%.0f", health.width, health.height),
+                "ifaceOri": health.interfaceOrientation.map(String.init) ?? "-"
+            ])
+            return health
         }
         runnerBootstrapTask = task
         return try await task.value
@@ -430,10 +442,12 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
         guard state.isReady else { return }
         runnerBootstrapTask?.cancel()
         runnerBootstrapTask = nil
-        _ = dh_stop_xctest_runner()
+        let client = runnerClient
         runnerState = .idle
         Task { @MainActor [weak self] in
             guard let self else { return }
+            try? await client.shutdown()
+            _ = dh_stop_xctest_runner()
             _ = try? await self.ensureRunnerReady()
         }
     }
@@ -498,7 +512,12 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
             "nx": String(format: "%.3f", nx),
             "ny": String(format: "%.3f", ny)
         ])
-        try await runnerClient.tap(nx: nx, ny: ny)
+        let reply = try await runnerClient.tap(nx: nx, ny: ny)
+        KairosLog.debug(.device, source: "XCTestRunner", "tap ok", metadata: [
+            "method": reply.method ?? "-",
+            "elapsedMs": reply.elapsedMs.map(String.init) ?? "-",
+            "displayID": reply.displayID.map(String.init) ?? "-"
+        ])
         lastHIDDispatchedAt = Date()
         onHIDCommandSent?()
     }
@@ -510,7 +529,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
             "nx": String(format: "%.3f", nx),
             "ny": String(format: "%.3f", ny)
         ])
-        try await runnerClient.doubleTap(nx: nx, ny: ny)
+        _ = try await runnerClient.doubleTap(nx: nx, ny: ny)
         lastHIDDispatchedAt = Date()
         onHIDCommandSent?()
     }
@@ -523,7 +542,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
             "ny": String(format: "%.3f", ny),
             "duration": String(format: "%.2f", duration)
         ])
-        try await runnerClient.longPress(nx: nx, ny: ny, duration: duration)
+        _ = try await runnerClient.longPress(nx: nx, ny: ny, duration: duration)
         lastHIDDispatchedAt = Date()
         onHIDCommandSent?()
     }
@@ -536,7 +555,12 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
             "to": String(format: "%.3f,%.3f", toX, toY),
             "duration": String(format: "%.2f", duration)
         ])
-        try await runnerClient.drag(fromX: fromX, fromY: fromY, toX: toX, toY: toY, duration: duration)
+        let reply = try await runnerClient.drag(fromX: fromX, fromY: fromY, toX: toX, toY: toY, duration: duration)
+        KairosLog.debug(.device, source: "XCTestRunner", "drag ok", metadata: [
+            "method": reply.method ?? "-",
+            "elapsedMs": reply.elapsedMs.map(String.init) ?? "-",
+            "displayID": reply.displayID.map(String.init) ?? "-"
+        ])
         lastHIDDispatchedAt = Date()
         onHIDCommandSent?()
     }
@@ -547,25 +571,46 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
         KairosLog.info(.device, source: "XCTestRunner", "type", metadata: [
             "length": "\(text.count)"
         ])
-        try await runnerClient.type(text: text)
+        let reply = try await runnerClient.type(text: text)
+        KairosLog.debug(.device, source: "XCTestRunner", "type ok", metadata: [
+            "method": reply.method ?? "-",
+            "elapsedMs": reply.elapsedMs.map(String.init) ?? "-"
+        ])
         lastHIDDispatchedAt = Date()
         onHIDCommandSent?()
     }
 
     func pressHome() async throws {
+        _ = try await pressHomeWithResult()
+    }
+
+    @discardableResult
+    func pressHomeWithResult() async throws -> XCTestRunnerActionResult {
         guard state.isReady else { throw Failure.noSession }
         _ = try await ensureRunnerReady()
         KairosLog.info(.device, source: "XCTestRunner", "home")
-        try await runnerClient.home()
-        lastHIDDispatchedAt = Date()
-        onHIDCommandSent?()
+        do {
+            let reply = try await runnerClient.home()
+            KairosLog.info(.device, source: "XCTestRunner", "home ok", metadata: [
+                "method": reply.method ?? "-",
+                "elapsedMs": reply.elapsedMs.map(String.init) ?? "-",
+                "displayID": reply.displayID.map(String.init) ?? "-",
+                "springboardState": reply.springboardState.map(String.init) ?? "-"
+            ])
+            lastHIDDispatchedAt = Date()
+            onHIDCommandSent?()
+            return reply
+        } catch {
+            KairosLog.error(.device, source: "XCTestRunner", "home failed: \(error.localizedDescription)")
+            throw error
+        }
     }
 
     func pressReturn() async throws {
         guard state.isReady else { throw Failure.noSession }
         _ = try await ensureRunnerReady()
         KairosLog.info(.device, source: "XCTestRunner", "key(return)")
-        try await runnerClient.key("return")
+        _ = try await runnerClient.key("return")
         lastHIDDispatchedAt = Date()
         onHIDCommandSent?()
     }
@@ -585,7 +630,7 @@ final class DeviceHubPhoneConnection: PhoneControlDriver, PhoneXCTestActions {
         case .right: "right"
         }
         KairosLog.info(.device, source: "XCTestRunner", "key(\(keyName))")
-        try await runnerClient.key(keyName)
+        _ = try await runnerClient.key(keyName)
         lastHIDDispatchedAt = Date()
         onHIDCommandSent?()
     }

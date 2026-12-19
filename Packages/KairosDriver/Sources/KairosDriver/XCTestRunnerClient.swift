@@ -3,15 +3,75 @@ import Foundation
 /// Health response returned by `GET http://127.0.0.1:8789/health` from `KairosRunner-Runner.app`.
 public struct XCTestRunnerHealth: Codable, Equatable, Sendable {
     public let ok: Bool
+    public let xctestActive: Bool
     public let width: Double
     public let height: Double
     public let orientation: Int
+    public let pid: Int?
+    public let displayID: UInt64?
+    public let interfaceOrientation: Int?
 
-    public init(ok: Bool, width: Double, height: Double, orientation: Int) {
+    public init(
+        ok: Bool,
+        xctestActive: Bool = true,
+        width: Double,
+        height: Double,
+        orientation: Int,
+        pid: Int? = nil,
+        displayID: UInt64? = nil,
+        interfaceOrientation: Int? = nil
+    ) {
         self.ok = ok
+        self.xctestActive = xctestActive
         self.width = width
         self.height = height
         self.orientation = orientation
+        self.pid = pid
+        self.displayID = displayID
+        self.interfaceOrientation = interfaceOrientation
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, xctestActive, width, height, orientation, pid, displayID, interfaceOrientation
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decode(Bool.self, forKey: .ok)
+        // Missing `xctestActive` is treated as false so stale/non-XCTest servers are rejected.
+        self.xctestActive = (try? c.decode(Bool.self, forKey: .xctestActive)) ?? false
+        self.width = (try? c.decode(Double.self, forKey: .width)) ?? 0
+        self.height = (try? c.decode(Double.self, forKey: .height)) ?? 0
+        self.orientation = (try? c.decode(Int.self, forKey: .orientation)) ?? 0
+        self.pid = try? c.decode(Int.self, forKey: .pid)
+        self.displayID = try? c.decode(UInt64.self, forKey: .displayID)
+        self.interfaceOrientation = try? c.decode(Int.self, forKey: .interfaceOrientation)
+    }
+}
+
+/// Structured execution receipt returned by `POST /home`, `/tap`, `/drag`, `/type`, `/key`.
+public struct XCTestRunnerActionResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let error: String?
+    public let method: String?
+    public let elapsedMs: Int?
+    public let displayID: UInt64?
+    public let springboardState: Int?
+
+    public init(
+        ok: Bool,
+        error: String? = nil,
+        method: String? = nil,
+        elapsedMs: Int? = nil,
+        displayID: UInt64? = nil,
+        springboardState: Int? = nil
+    ) {
+        self.ok = ok
+        self.error = error
+        self.method = method
+        self.elapsedMs = elapsedMs
+        self.displayID = displayID
+        self.springboardState = springboardState
     }
 }
 
@@ -114,24 +174,30 @@ public final class XCTestRunnerClient: Sendable {
         guard decoded.ok else {
             throw XCTestRunnerError.serverReportedFailure("health_not_ok")
         }
+        guard decoded.xctestActive else {
+            throw XCTestRunnerError.serverReportedFailure("xctest_session_inactive")
+        }
         return decoded
     }
 
-    public func tap(nx: Double, ny: Double) async throws {
+    @discardableResult
+    public func tap(nx: Double, ny: Double) async throws -> XCTestRunnerActionResult {
         try await postAction(path: "/tap", payload: [
             "nx": Self.clampNormalized(nx),
             "ny": Self.clampNormalized(ny)
         ])
     }
 
-    public func doubleTap(nx: Double, ny: Double) async throws {
+    @discardableResult
+    public func doubleTap(nx: Double, ny: Double) async throws -> XCTestRunnerActionResult {
         try await postAction(path: "/doubleTap", payload: [
             "nx": Self.clampNormalized(nx),
             "ny": Self.clampNormalized(ny)
         ])
     }
 
-    public func longPress(nx: Double, ny: Double, duration: Double = 0.8) async throws {
+    @discardableResult
+    public func longPress(nx: Double, ny: Double, duration: Double = 0.8) async throws -> XCTestRunnerActionResult {
         try await postAction(path: "/longPress", payload: [
             "nx": Self.clampNormalized(nx),
             "ny": Self.clampNormalized(ny),
@@ -139,13 +205,14 @@ public final class XCTestRunnerClient: Sendable {
         ])
     }
 
+    @discardableResult
     public func drag(
         fromX: Double,
         fromY: Double,
         toX: Double,
         toY: Double,
         duration: Double = 0.35
-    ) async throws {
+    ) async throws -> XCTestRunnerActionResult {
         try await postAction(path: "/drag", payload: [
             "fromX": Self.clampNormalized(fromX),
             "fromY": Self.clampNormalized(fromY),
@@ -156,22 +223,25 @@ public final class XCTestRunnerClient: Sendable {
     }
 
     /// Native Unicode / Chinese text input via `POST /type`.
-    public func type(text: String) async throws {
-        guard !text.isEmpty else { return }
-        try await postAction(path: "/type", payload: ["text": text])
+    @discardableResult
+    public func type(text: String) async throws -> XCTestRunnerActionResult {
+        guard !text.isEmpty else { return XCTestRunnerActionResult(ok: true) }
+        return try await postAction(path: "/type", payload: ["text": text])
     }
 
     /// Special key injection (`return|backspace|delete|escape|tab|space|up|down|left|right`).
-    public func key(_ key: String) async throws {
+    @discardableResult
+    public func key(_ key: String) async throws -> XCTestRunnerActionResult {
         try await postAction(path: "/key", payload: ["key": key])
     }
 
-    public func home() async throws {
+    @discardableResult
+    public func home() async throws -> XCTestRunnerActionResult {
         try await postAction(path: "/home", payload: [:])
     }
 
     public func shutdown() async throws {
-        try await postAction(path: "/shutdown", payload: [:])
+        _ = try await postAction(path: "/shutdown", payload: [:], timeout: 1.0)
     }
 
     // MARK: - Helpers
@@ -181,19 +251,20 @@ public final class XCTestRunnerClient: Sendable {
         return min(1.0, max(0.0, value))
     }
 
-    private struct ActionReply: Decodable {
-        let ok: Bool
-        let error: String?
-    }
-
-    private func postAction(path: String, payload: [String: Any]) async throws {
+    private func postAction(
+        path: String,
+        payload: [String: Any],
+        timeout: TimeInterval = 8.0
+    ) async throws -> XCTestRunnerActionResult {
         let body = try JSONSerialization.data(withJSONObject: payload, options: [])
-        let data = try await send(method: "POST", path: path, body: body, timeout: 8.0)
-        if !data.isEmpty, let reply = try? JSONDecoder().decode(ActionReply.self, from: data) {
+        let data = try await send(method: "POST", path: path, body: body, timeout: timeout)
+        if !data.isEmpty, let reply = try? JSONDecoder().decode(XCTestRunnerActionResult.self, from: data) {
             if !reply.ok {
                 throw XCTestRunnerError.serverReportedFailure(reply.error ?? "unknown_error")
             }
+            return reply
         }
+        return XCTestRunnerActionResult(ok: true)
     }
 
     private func send(
@@ -224,7 +295,8 @@ public final class XCTestRunnerClient: Sendable {
     }
 }
 
-/// Probes `GET /health` first; if the runner is not alive yet, triggers `launch()` and polls until ready.
+/// Probes `GET /health` first; if the runner is not alive (or lacks an active XCTest session),
+/// triggers `launch()` and polls until ready.
 public enum XCTestRunnerBootstrapper {
     public static func ensureReady(
         client: XCTestRunnerClient,

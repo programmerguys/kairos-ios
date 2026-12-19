@@ -331,6 +331,42 @@ public struct KairosDrawerSheet<ViewModel: KairosViewModelProtocol>: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(KairosTheme.subtleFill, in: Capsule())
+
+                    if link.stage == .ready {
+                        HStack(spacing: 8) {
+                            Button {
+                                viewModel.testRunnerHome()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if viewModel.isTestingRunnerHome {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .tint(KairosTheme.onInk)
+                                    } else {
+                                        Image(systemName: "house.fill")
+                                            .font(.system(size: 11, weight: .semibold))
+                                    }
+                                    Text(viewModel.isTestingRunnerHome ? "测试中…" : "一键测回桌面")
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                .foregroundStyle(KairosTheme.onInk)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(KairosTheme.ink, in: Capsule())
+                            }
+                            .buttonStyle(KairosTactileButtonStyle())
+                            .disabled(viewModel.isTestingRunnerHome)
+
+                            if let result = viewModel.runnerHomeTestResult, !result.isEmpty {
+                                let isFailure = result.hasPrefix("失败")
+                                Text(result)
+                                    .font(KairosTypography.microBadge)
+                                    .foregroundStyle(isFailure ? KairosTheme.statusError : KairosTheme.statusGreenStrong)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
                 }
 
                 if let diag = link.diagnosticDetail, !diag.isEmpty {

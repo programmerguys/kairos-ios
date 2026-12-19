@@ -387,6 +387,8 @@ public protocol KairosViewModelProtocol: ObservableObject {
     var isRefreshingChatGPTQuota: Bool { get }
     var geminiKeyStatus: GeminiKeyProbeStatus { get }
     var phoneLink: KairosPhoneLinkStatus { get }
+    var isTestingRunnerHome: Bool { get }
+    var runnerHomeTestResult: String? { get }
 
     // Real-time diagnostic logs (HaiPro OS style console)
     var diagnosticLogs: [KairosLogEntry] { get }
@@ -419,6 +421,7 @@ public protocol KairosViewModelProtocol: ObservableObject {
     func connectPhone()
     func disconnectPhone()
     func retryRunnerLaunch()
+    func testRunnerHome()
     func copyDiagnosticLogs(_ entries: [KairosLogEntry]?)
     func exportDiagnosticLogsFile(_ entries: [KairosLogEntry]?) -> URL?
     func clearDiagnosticLogs()
@@ -469,6 +472,8 @@ public final class MockKairosViewModel: KairosViewModelProtocol {
     @Published public var isRefreshingChatGPTQuota = false
     @Published public var geminiKeyStatus: GeminiKeyProbeStatus = .verified(rateLimitRemaining: nil, rateLimitLimit: nil)
     @Published public var phoneLink = KairosPhoneLinkStatus(stage: .ready, detail: "iPhone · 开发者服务已就绪")
+    @Published public var isTestingRunnerHome = false
+    @Published public var runnerHomeTestResult: String? = nil
     @Published public var diagnosticLogs: [KairosLogEntry] = [
         KairosLogEntry(category: .device, level: .info, source: "DeviceHub", message: "开发者服务已就绪", metadata: ["resolution": "1206x2622"]),
         KairosLogEntry(category: .webrtc, level: .info, source: "SkydiveWebRTC", message: "DataChannel 0 state -> open", metadata: ["iceState": "connected"]),
@@ -704,6 +709,9 @@ public final class MockKairosViewModel: KairosViewModelProtocol {
 
     public func disconnectPhone() { phoneLink = .idle }
     public func retryRunnerLaunch() {}
+    public func testRunnerHome() {
+        runnerHomeTestResult = "已回桌面（springboard_activate · 120ms）"
+    }
 
     public func copyDiagnosticLogs(_ entries: [KairosLogEntry]? = nil) {
         let text = (entries ?? diagnosticLogs).map(\.formattedLine).joined(separator: "\n")

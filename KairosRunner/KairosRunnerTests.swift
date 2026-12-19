@@ -2,8 +2,9 @@ import Foundation
 import XCTest
 
 /// Long-lived UI Test entry point for `KairosRunner-Runner.app`.
-/// Starts the loopback JSON HTTP server on `127.0.0.1:8789` (or `KAIROS_RUNNER_PORT`) and stays
-/// resident until explicitly asked to shut down (`POST /shutdown`) or terminated by `testmanagerd`.
+/// Starts the loopback JSON HTTP server on `127.0.0.1:8789` (or `KAIROS_RUNNER_PORT`) ONLY inside
+/// an active `XCTestCase` run authorized by `testmanagerd`, and stays resident until `POST /shutdown`
+/// or termination by `testmanagerd`.
 final class KairosRunnerTests: XCTestCase {
     @MainActor
     func testRunKairosRunnerServer() {
@@ -12,7 +13,7 @@ final class KairosRunnerTests: XCTestCase {
         let port = envPort ?? 8789
 
         let shutdownExpectation = expectation(description: "KairosRunner shutdown")
-        let server = KairosRunnerHTTPServer(port: port) {
+        let server = KairosRunnerHTTPServer(port: port, xctestSessionActive: true) {
             DispatchQueue.main.async {
                 shutdownExpectation.fulfill()
             }
@@ -25,7 +26,10 @@ final class KairosRunnerTests: XCTestCase {
             return
         }
 
-        NSLog("[KairosRunner] Server running on 127.0.0.1:%u", port)
+        NSLog("[KairosRunner] Active XCTest server running on 127.0.0.1:%u (pid=%d, daemonActive=%d)",
+              port,
+              ProcessInfo.processInfo.processIdentifier,
+              KairosXCTestBridge.isDaemonSessionActive() ? 1 : 0)
         wait(for: [shutdownExpectation], timeout: .infinity)
         server.stop()
     }

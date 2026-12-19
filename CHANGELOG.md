@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.3] - 2026-12-19
+
+### Fixed
+- **Fixed iOS 27.4 physical iPhone Duo「返回桌面」no-op (`XCUIDevice.shared.press(.home)` ignored on device)**:
+  - Real-device `kairos-diagnostics.jsonl` + XCTest probe screenshots on physical iPhone Duo (iOS 27.4) proved `XCUIDevice.shared.press(.home)` (and `XCDeviceEvent` page `0x0C` / usage `0x40`) stalls ~5.5s and silently does nothing on iOS 27.4, whereas `XCUIApplication(bundleIdentifier: "com.apple.springboard").activate()` reliably returns to the Home Screen in ~0.3–1.4s.
+  - Replaced `POST /home` in `KairosRunnerHTTPServer` with `XCUIApplication(bundleIdentifier: "com.apple.springboard").activate()` executing directly on the `XCTestCase` main-thread RunLoop (`DispatchQueue.main.async`), returning structured receipt metadata (`method`, `elapsedMs`, `displayID`, `springboardState`).
+- **Fixed iPhone Duo unfolded dual-screen (`LCD-1`) touch coordinate mismatch & Swift 6 `@noescape` text-input crash**:
+  - Real-device probe revealed `springboard.frame` erroneously reports the turned-off folded outer screen (`466×678`, `displayID=1`) while unfolded `LCD-1` is active (`950.67×668.67`, `displayID=2`), causing `XCUICoordinate` taps to hit the wrong display and stall ~4.9s.
+  - Added Objective-C `KairosXCTestBridge` (`KairosRunner/KairosXCTestBridge.{h,m}`) using `XCUIScreen.main`'s true active `displayID`, screenshot point size, and `XCTRunnerDaemonSession.getInterfaceOrientationWithReply:` to synthesize `tap` / `doubleTap` / `longPress` / `drag` / native Unicode & Chinese `typeText` directly via `XCSynthesizedEventRecord(name:displayID:interfaceOrientation:)` + `XCPointerEventPath`, also eliminating the Swift 6 `@convention(block)` `@noescape` runtime crash in the old `sendStringViaDaemonProxy`.
+- **Hardened against zombie Runner processes & stale port 8789 bindings**:
+  - `KairosRunnerHTTPServer` refuses to bind port `8789` outside an active `XCTestCase` session and returns `xctestActive` + `daemonActive` + `pid` + `displayID` from `GET /health` (returning HTTP 503 if inactive); `XCTestRunnerClient.health()` rejects responses without `xctestActive: true`.
+  - `Scripts/devicehub/build-pairing.sh` now sets `"KillExisting": true` in `dvt/xctest` `run_over_rsd` launch options so any stale/manually-launched `KairosRunner-Runner` process is cleanly terminated before launching a fresh `testmanagerd`-authorized session.
+
+### Added
+- **Drawer「一键测回桌面」Quick-Verify Button**:
+  - Added a one-tap「一键测回桌面」button inside the Drawer's「这台 iPhone」card when connected, invoking `pressHomeWithResult()` and displaying the live execution method, elapsed ms, display ID, or exact error directly beside the button.
+
 ## [0.2.2] - 2026-12-19
 
 ### Fixed

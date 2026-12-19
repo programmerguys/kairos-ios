@@ -609,7 +609,7 @@ pub async fn run_over_rsd<L: XCUITestListener, F: Fn(&str) + Send>(
     .await
     .map_err(|_| IdeviceError::UnexpectedResponse("init_main_session timeout".into()))??;
 
-    let (launch_args, launch_env, launch_options) = build_launch_env(
+    let (launch_args, launch_env, mut launch_options) = build_launch_env(
         ios_major_version,
         &session_id,
         &cfg.runner_app_path,
@@ -619,6 +619,9 @@ pub async fn run_over_rsd<L: XCUITestListener, F: Fn(&str) + Send>(
         cfg.runner_env.as_ref(),
         cfg.runner_args.as_deref(),
     );
+    // Always terminate any stale or manually-opened KairosRunner-Runner process before spawning
+    // the fresh testmanagerd-authorized session so port 8789 can never stay bound to a zombie shell.
+    launch_options.insert("KillExisting".into(), plist::Value::Boolean(true));
 
     on_stage("launch_runner");
     let pid = crate::time::timeout(
@@ -1114,8 +1117,27 @@ impl idevice::services::dvt::xctest::listener::XCUITestListener for DiagnosticXc
         Ok(())
     }
 
+    async fn did_begin_initializing_for_ui_testing(&mut self) -> Result<(), IdeviceError> {
+        crate::emit_diagnostic(1, "xctest_runner=ui_init_started");
+        Ok(())
+    }
+
     async fn test_case_did_start(&mut self, test_class: &str, method: &str) -> Result<(), IdeviceError> {
         crate::emit_diagnostic(1, &format!("xctest_runner=case_started {test_class}.{method}"));
+        Ok(())
+    }
+
+    async fn test_case_did_finish(
+        &mut self,
+        result: idevice::services::dvt::xctest::listener::XCTestCaseResult,
+    ) -> Result<(), IdeviceError> {
+        crate::emit_diagnostic(
+            1,
+            &format!(
+                "xctest_runner=case_finished {}.{} status={} duration={:.2}s",
+                result.test_class, result.method, result.status, result.duration
+            ),
+        );
         Ok(())
     }
 
