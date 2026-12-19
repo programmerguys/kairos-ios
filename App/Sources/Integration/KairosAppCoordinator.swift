@@ -323,7 +323,7 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
                     }
                 } else if wasWebRTC || !self.listener.isRunning {
                     do {
-                        try await self.audioSession.activateVoiceChatAEC()
+                        try await self.audioSession.activateDefaultPlayAndRecord()
                         try await self.listener.start()
                         self.mixer = PCMBypassMixer(targetRate: self.listener.sampleRate)
                         self.setPhase(.listening)
@@ -818,8 +818,8 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             hint("Skydive 已连通，请说话")
         } else {
             do {
-                try await audioSession.activateVoiceChatAEC()
-                KairosLog.info(.audio, source: "Coordinator", "AVAudioSession voiceChat AEC activated")
+                try await audioSession.activateDefaultPlayAndRecord()
+                KairosLog.info(.audio, source: "Coordinator", "AVAudioSession playAndRecord (Mode.default) activated")
             } catch {
                 KairosLog.warn(.audio, source: "Coordinator", "AVAudioSession activation warning: \(error.localizedDescription)")
             }
@@ -1085,6 +1085,20 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
             if isCurrentlyRecordingScreen { mixer.pushAI(pcm16: pcm, sampleRate: Double(rate)) }
         case .text:
             break
+        case .annotation(let text, let kind):
+            KairosLog.info(.brain, source: "Coordinator", "Annotation (\(kind.rawValue)): \(text)")
+            lastHeard = text
+            guard sessionActive else { return }
+            let duration: Double = kind.needsAlertBanner ? 6.0 : 3.0
+            hint(text, duration: duration)
+            if !sessionPhase.isConfirming {
+                island.pushAnnotation(
+                    text: text,
+                    kind: kind,
+                    phase: sessionPhase,
+                    brainName: selectedBrain.displayName
+                )
+            }
         case .unsolicitedAction:
             if sessionActive, usesExternalWebRTCMic, let loop {
                 Task { await loop.handle(utterance: "语音指令") }
@@ -1348,11 +1362,11 @@ final class KairosAppCoordinator: KairosViewModelProtocol {
         Task { try? await audioSession.deactivate() }
     }
 
-    private func hint(_ text: String) {
+    private func hint(_ text: String, duration: Double = 1.8) {
         hintTask?.cancel()
         withAnimation(KairosMotion.calmTransition) { transientHint = text }
         hintTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.8))
+            try? await Task.sleep(for: .seconds(duration))
             guard !Task.isCancelled else { return }
             withAnimation(KairosMotion.calmTransition) { self?.transientHint = nil }
         }

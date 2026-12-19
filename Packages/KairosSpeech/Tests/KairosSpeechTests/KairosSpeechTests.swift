@@ -115,6 +115,26 @@ struct AudioSessionTests {
         #expect(await manager.shouldSuppressMicInput(at: tapTime.addingTimeInterval(0.300)) == false)
         #expect(await manager.shouldSuppressMicInput(at: tapTime.addingTimeInterval(0.500)) == false)
     }
+
+    @Test("Configures playAndRecord + Mode.default (non-VoIP) with speaker, Bluetooth HFP, and mixWithOthers")
+    func configuresDefaultPlayAndRecordNonVoIP() async throws {
+        let backend = MockAudioSessionBackend()
+        let manager = KairosAudioSessionManager(backend: backend, tapSuppressionWindow: 0.300)
+
+        try await manager.activateDefaultPlayAndRecord()
+        let profile = await manager.activeProfile
+        #expect(profile == .defaultPlayAndRecord)
+        #expect(profile?.category == "playAndRecord")
+        #expect(profile?.mode == "default")
+        #expect(profile?.hardwareAECEnabled == false)
+        #expect(profile?.defaultToSpeaker == true)
+        #expect(profile?.allowBluetoothHFP == true)
+        #expect(profile?.mixWithOthers == true)
+
+        try await manager.deactivate()
+        #expect(await manager.activeProfile == nil)
+        #expect(backend.deactivatedCount == 1)
+    }
 }
 
 @Suite("KairosTTSRouter (3 Tiers & Fish Audio Buffering/Fallback)")

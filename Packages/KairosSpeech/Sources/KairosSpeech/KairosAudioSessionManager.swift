@@ -10,6 +10,18 @@ public struct KairosAudioSessionProfile: Sendable, Equatable {
     public var allowBluetoothHFP: Bool
     public var mixWithOthers: Bool
 
+    /// Non-VoIP full-duplex profile (`.playAndRecord` + `.default` + speaker/Bluetooth HFP/mixWithOthers).
+    /// Avoids iOS marking the app as a VoIP call, which otherwise causes `displayservice` to reject
+    /// screen/HID capture with `CoreDeviceError 9022`.
+    public static let defaultPlayAndRecord = KairosAudioSessionProfile(
+        category: "playAndRecord",
+        mode: "default",
+        hardwareAECEnabled: false,
+        defaultToSpeaker: true,
+        allowBluetoothHFP: true,
+        mixWithOthers: true
+    )
+
     public static let voiceChatAEC = KairosAudioSessionProfile(
         category: "playAndRecord",
         mode: "voiceChat",
@@ -21,8 +33,8 @@ public struct KairosAudioSessionProfile: Sendable, Equatable {
 
     public init(
         category: String = "playAndRecord",
-        mode: String = "voiceChat",
-        hardwareAECEnabled: Bool = true,
+        mode: String = "default",
+        hardwareAECEnabled: Bool = false,
         defaultToSpeaker: Bool = true,
         allowBluetoothHFP: Bool = true,
         mixWithOthers: Bool = true
@@ -43,7 +55,7 @@ public protocol AudioSessionBackend: Sendable {
     func deactivate() throws
 }
 
-/// Default Apple `AVAudioSession` backend (`.playAndRecord` + `.voiceChat` for hardware AEC on iOS).
+/// Default Apple `AVAudioSession` backend (honors `profile.mode`, defaulting to `.default` to avoid VoIP 9022).
 public struct SystemAudioSessionBackend: AudioSessionBackend {
     public init() {}
 
@@ -54,7 +66,11 @@ public struct SystemAudioSessionBackend: AudioSessionBackend {
         if profile.defaultToSpeaker { options.insert(.defaultToSpeaker) }
         if profile.allowBluetoothHFP { options.insert(.allowBluetoothHFP) }
         if profile.mixWithOthers { options.insert(.mixWithOthers) }
-        try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+        let avMode: AVAudioSession.Mode = (profile.mode == "voiceChat") ? .voiceChat : .default
+        try session.setCategory(.playAndRecord, mode: avMode, options: options)
+        try? session.setPreferredSampleRate(48_000)
+        try? session.setPreferredIOBufferDuration(0.01)
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         try session.setActive(true)
         #endif
     }
@@ -104,6 +120,12 @@ public actor KairosAudioSessionManager {
     ) {
         self.backend = backend
         self.vibrationGate = TapVibrationGate(suppressionWindow: tapSuppressionWindow)
+    }
+
+    public func activateDefaultPlayAndRecord() throws {
+        let profile = KairosAudioSessionProfile.defaultPlayAndRecord
+        try backend.apply(profile: profile)
+        activeProfile = profile
     }
 
     public func activateVoiceChatAEC() throws {

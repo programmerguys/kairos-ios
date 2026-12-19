@@ -6,8 +6,10 @@
 //   KairosBrain.ChatGPTSkydiveBrain; touch delivery lives in AgentLoop + DriverPhoneControl.
 // - No `timely()` / frame-age / portrait gates: every frame is sent, and a rotated screen just
 //   resizes the pixel pool (SkydiveRenderer adapts) without renegotiating or dropping the session.
-// - Full RTCPeerConnectionDelegate diagnostics, properly locked RTCAudioSession activation,
-//   remote audio track enablement, and real-time mic audioLevel + RTP stats telemetry.
+// - Full RTCPeerConnectionDelegate diagnostics, custom RemoteIO RTCAudioDevice (`SkydiveAudio`)
+//   with `AVAudioSession.Mode.default` (no VoIP `.voiceChat` / `VoiceProcessingIO`, eliminating
+//   `CoreDeviceError 9022` on `displayservice`), remote audio track enablement, and real-time
+//   RemoteIO waveform + RTP stats telemetry.
 
 import AVFoundation
 import CoreGraphics
@@ -159,20 +161,19 @@ private final class PeerEvents: NSObject, RTCPeerConnectionDelegate, @unchecked 
 }
 
 /// The real ChatGPT Skydive transport: WebRTC (unified plan) with
-/// - an outgoing microphone track (WebRTC's own audio unit captures the mic; the model's voice
-///   plays through WebRTC's remote audio track),
+/// - a custom `kAudioUnitSubType_RemoteIO` `RTCAudioDevice` (`SkydiveAudio`) + `AVAudioSession.Mode.default`
+///   so iOS never marks Kairos as a VoIP call (preventing `displayservice` `CoreDeviceError 9022`),
+/// - an outgoing microphone track and remote AI voice playback through `SkydiveAudio`,
 /// - an outgoing screen track fed from DeviceHub frames / brain observations,
 /// - DataChannel 0 (negotiated, ordered) carrying `computer.*` commands and their receipts.
 @MainActor
 final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
-    private static let factory: RTCPeerConnectionFactory = {
+    private static let sslInitialized: Void = {
         RTCInitializeSSL()
-        return RTCPeerConnectionFactory(encoderFactory: RTCDefaultVideoEncoderFactory(),
-                                        decoderFactory: RTCDefaultVideoDecoderFactory())
     }()
 
     enum Failure: Error, LocalizedError {
-        case peer, microphone, screen, channel, channelTimeout(iceState: String), notConnected
+        case peer, microphone, screen, channel, channelTimeout(iceState: String), notConnected, audioCapture
         var errorDescription: String? {
             switch self {
             case .peer: "WebRTC 无法启动"
@@ -181,6 +182,7 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
             case .channel: "无法创建 Skydive 指令通道"
             case .channelTimeout(let iceState): "Skydive 指令通道未能打开（ICE: \(iceState)），请检查代理 UDP/WebRTC 转发"
             case .notConnected: "Skydive 尚未连接"
+            case .audioCapture: "RemoteIO 音频采集启动失败"
             }
         }
     }
@@ -191,6 +193,8 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
     nonisolated let incomingMessages: AsyncStream<Data>
     private let incomingSink: AsyncStream<Data>.Continuation
     private let account: ChatGPTAccount
+    private var audioDevice: SkydiveAudio?
+    private var callFactory: RTCPeerConnectionFactory?
     private var peer: RTCPeerConnection?
     private var peerEvents: PeerEvents?
     private var channel: RTCDataChannel?
@@ -204,7 +208,7 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
     private var renderer: SkydiveRenderer?
     private var viewport = (width: 720, height: 1560)
     private var sending = false
-    private var isRTCAudioActive = false
+    private var isAudioSessionActive = false
     private var audioRecovery = AudioSessionRecoveryPolicy()
     private var audioObservers: [NSObjectProtocol] = []
 
@@ -234,7 +238,7 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
 
     /// `token` is ignored: `ChatGPTAccount.answer` carries (and refreshes) the OAuth session.
     func connect(token: String, viewportWidth: Int, viewportHeight: Int) async throws {
-        if peer != nil || channel != nil || sending || isRTCAudioActive {
+        if peer != nil || channel != nil || sending || isAudioSessionActive || audioDevice != nil {
             teardownSynchronously()
         }
         viewport = SkydiveRenderer.scaledToWidth(
@@ -243,15 +247,23 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
             targetWidth: Self.targetVideoWidth
         )
         renderer = SkydiveRenderer(targetWidth: Self.targetVideoWidth, height: viewport.height)
-        KairosLog.info(.webrtc, source: "SkydiveWebRTC", "Starting WebRTC connect", metadata: [
+        KairosLog.info(.webrtc, source: "SkydiveWebRTC", "Starting WebRTC connect (RemoteIO + Mode.default)", metadata: [
             "viewport": "\(viewport.width)x\(viewport.height)"
         ])
 
-        configureRTCAudioSession(activate: true, enableAudio: false)
+        activateSystemAudioSession()
 
         let config = RTCConfiguration()
         config.sdpSemantics = .unifiedPlan
-        let factory = Self.factory
+        _ = Self.sslInitialized
+        let io = SkydiveAudio()
+        audioDevice = io
+        let factory = RTCPeerConnectionFactory(
+            encoderFactory: RTCDefaultVideoEncoderFactory(),
+            decoderFactory: RTCDefaultVideoDecoderFactory(),
+            audioDevice: io
+        )
+        callFactory = factory
         let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
 
         let pcDelegate = PeerEvents()
@@ -387,10 +399,17 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
         let sink = incomingSink
         forward = Task { for await message in listener.stream { sink.yield(message) } }
 
-        // Explicitly activate RTCAudioSession under lock and enable audio unit + mic track.
+        // Explicitly start RemoteIO capture & playback under AVAudioSession.Mode.default.
         installAudioSessionObserversIfNeeded()
-        configureRTCAudioSession(activate: true, enableAudio: true)
+        activateSystemAudioSession()
         mic.isEnabled = microphoneRequestedEnabled
+        let captureStarted = io.startCapture()
+        if !captureStarted {
+            KairosLog.error(.audio, source: "SkydiveWebRTC", "RemoteIO startCapture failed", metadata: [
+                "status": "\(io.lastStatus)",
+                "route": currentAudioRouteSummary()
+            ])
+        }
         sending = true
         audioRecovery.setSending(true)
         audioRecovery.resume()
@@ -403,8 +422,9 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
         lastVideoLogAt = Date()
         lastStatsLogAt = Date()
 
-        KairosLog.info(.webrtc, source: "SkydiveWebRTC", "Skydive WebRTC fully connected", metadata: [
+        KairosLog.info(.webrtc, source: "SkydiveWebRTC", "Skydive WebRTC fully connected (RemoteIO)", metadata: [
             "micEnabled": "\(mic.isEnabled)",
+            "remoteIOStarted": "\(captureStarted)",
             "iceState": PeerEvents.name(pc.iceConnectionState),
             "route": currentAudioRouteSummary()
         ])
@@ -416,8 +436,8 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
     }
 
     /// Synchronous teardown safe to call from `applicationWillTerminate` or `disconnect()`:
-    /// closes the peer/channel, disables WebRTC's audio unit, and notifies iOS to hand the
-    /// microphone back immediately to other apps (e.g. WeChat IME voice input).
+    /// stops RemoteIO, closes the peer/channel, and notifies iOS to hand the microphone back
+    /// immediately to other apps (e.g. WeChat IME voice input).
     func teardownSynchronously() {
         sending = false
         audioRecovery.setSending(false)
@@ -428,63 +448,68 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
         events?.finish(); events = nil
         channel?.delegate = nil; channel?.close(); channel = nil
         microphone?.isEnabled = false; microphone = nil
+        audioDevice?.stopCapture()
         peer?.delegate = nil; peer?.close(); peer = nil
         peerEvents = nil
+        callFactory = nil
+        audioDevice = nil
         source = nil; capturer = nil; renderer = nil
         connectedAt = nil
         onAudioLevel?(0)
-        deactivateRTCAudioSession()
+        deactivateSystemAudioSession()
     }
 
-    /// Temporarily releases `RTCAudioSession` (e.g. when the user pauses a session)
-    /// cleanly through WebRTC's own lock without bypassing it via raw `AVAudioSession`.
+    /// Temporarily stops RemoteIO and releases `AVAudioSession` (e.g. when the user pauses a session)
+    /// so other apps (e.g. WeChat IME voice input) regain the microphone immediately.
     func suspendAudioSession() {
         audioRecovery.suspend()
         microphone?.isEnabled = false
+        audioDevice?.stopCapture()
         onAudioLevel?(0)
-        deactivateRTCAudioSession()
+        deactivateSystemAudioSession()
     }
 
-    /// Re-activates `RTCAudioSession` when resuming a paused WebRTC session.
+    /// Re-activates `AVAudioSession` (`.default` mode) and restarts RemoteIO when resuming a paused session.
     func resumeAudioSession() {
         audioRecovery.resume()
         guard sending else { return }
-        configureRTCAudioSession(activate: true, enableAudio: true)
+        activateSystemAudioSession()
+        let started = audioDevice?.startCapture() ?? false
         microphone?.isEnabled = microphoneRequestedEnabled
+        KairosLog.info(.audio, source: "SkydiveWebRTC", "Resumed RemoteIO audio session", metadata: [
+            "remoteIOStarted": "\(started)",
+            "route": currentAudioRouteSummary()
+        ])
     }
 
     /// Called after DeviceHub finishes an on-demand `displayservice` HID-auth burst.
     /// If iOS interrupted our audio session during the burst without delivering `.ended`,
-    /// re-activates `RTCAudioSession` cleanly.
+    /// re-activates `AVAudioSession` and restarts RemoteIO cleanly.
     func notifyHIDBurstCompleted() {
         if case .recover(let reason) = audioRecovery.handlePostHIDBurstCheck() {
             recoverAudioSession(reason: reason)
         }
     }
 
-    private func deactivateRTCAudioSession() {
-        guard isRTCAudioActive else { return }
-        let rtcAudio = RTCAudioSession.sharedInstance()
-        rtcAudio.lockForConfiguration()
-        rtcAudio.isAudioEnabled = false
-        try? rtcAudio.setActive(false)
-        rtcAudio.unlockForConfiguration()
-        isRTCAudioActive = false
+    private func deactivateSystemAudioSession() {
+        guard isAudioSessionActive else { return }
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setPreferredInput(nil)
+        try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+        #endif
+        isAudioSessionActive = false
+        KairosLog.info(.audio, source: "SkydiveWebRTC", "AVAudioSession deactivated (notifyOthersOnDeactivation)")
     }
 
     /// Called ONLY on app termination (`applicationWillTerminate`) or full session stop
-    /// after `teardownSynchronously()` has deactivated `RTCAudioSession`, so other apps
-    /// (e.g. WeChat IME voice input) regain the microphone immediately.
+    /// after `teardownSynchronously()`, ensuring other apps (e.g. WeChat IME voice input)
+    /// regain the microphone immediately without ever touching `RTCAudioSession`.
     static func releaseSystemAudioSessionOnExit() {
-        let rtcAudio = RTCAudioSession.sharedInstance()
-        rtcAudio.lockForConfiguration()
-        rtcAudio.isAudioEnabled = false
-        if rtcAudio.isActive {
-            try? rtcAudio.setActive(false)
-        }
-        rtcAudio.unlockForConfiguration()
         #if os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        let session = AVAudioSession.sharedInstance()
+        try? session.setPreferredInput(nil)
+        try? session.setActive(false, options: [.notifyOthersOnDeactivation])
         #endif
     }
 
@@ -636,42 +661,52 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
 
     private func recoverAudioSession(reason: String) {
         guard sending else { return }
-        KairosLog.info(.audio, source: "SkydiveWebRTC", "Recovering RTCAudioSession", metadata: ["reason": reason])
-        deactivateRTCAudioSession()
-        configureRTCAudioSession(activate: true, enableAudio: true)
+        KairosLog.info(.audio, source: "SkydiveWebRTC", "Recovering RemoteIO audio session", metadata: ["reason": reason])
+        audioDevice?.stopCapture()
+        deactivateSystemAudioSession()
+        activateSystemAudioSession()
+        let started = audioDevice?.startCapture() ?? false
         microphone?.isEnabled = microphoneRequestedEnabled
+        KairosLog.info(.audio, source: "SkydiveWebRTC", "RemoteIO recovery finished", metadata: [
+            "reason": reason,
+            "remoteIOStarted": "\(started)",
+            "route": currentAudioRouteSummary()
+        ])
     }
 
-    private func configureRTCAudioSession(activate: Bool, enableAudio: Bool) {
-        let rtcAudio = RTCAudioSession.sharedInstance()
-        rtcAudio.useManualAudio = true
-        rtcAudio.lockForConfiguration()
-        defer { rtcAudio.unlockForConfiguration() }
+    private func activateSystemAudioSession() {
+        #if os(iOS)
         do {
-            if activate && !isRTCAudioActive {
-                let rtcConfig = RTCAudioSessionConfiguration.webRTC()
-                rtcConfig.category = AVAudioSession.Category.playAndRecord.rawValue
-                rtcConfig.mode = AVAudioSession.Mode.voiceChat.rawValue
-                #if os(iOS)
-                rtcConfig.categoryOptions = [.allowBluetoothHFP, .defaultToSpeaker, .mixWithOthers]
-                #endif
-                RTCAudioSessionConfiguration.setWebRTC(rtcConfig)
-                try rtcAudio.setConfiguration(rtcConfig, active: true)
-                isRTCAudioActive = true
-            } else if !activate && isRTCAudioActive {
-                rtcAudio.isAudioEnabled = false
-                try rtcAudio.setActive(false)
-                isRTCAudioActive = false
-            }
-            rtcAudio.isAudioEnabled = enableAudio
-            KairosLog.info(.audio, source: "SkydiveWebRTC", "RTCAudioSession configured", metadata: [
-                "active": "\(isRTCAudioActive)",
-                "audioEnabled": "\(enableAudio)",
+            let audio = AVAudioSession.sharedInstance()
+            try audio.setCategory(
+                .playAndRecord,
+                mode: .default,
+                options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
+            )
+            try? audio.setPreferredSampleRate(48_000)
+            try? audio.setPreferredIOBufferDuration(0.01)
+            try? audio.setAllowHapticsAndSystemSoundsDuringRecording(true)
+            try audio.setActive(true)
+            isAudioSessionActive = true
+            KairosLog.info(.audio, source: "SkydiveWebRTC", "AVAudioSession configured (playAndRecord + Mode.default)", metadata: [
+                "mode": audio.mode.rawValue,
+                "sampleRate": "\(Int(audio.sampleRate))",
                 "route": currentAudioRouteSummary()
             ])
         } catch {
-            KairosLog.error(.audio, source: "SkydiveWebRTC", "RTCAudioSession error: \(error.localizedDescription)")
+            KairosLog.error(.audio, source: "SkydiveWebRTC", "AVAudioSession error: \(error.localizedDescription)")
         }
+        #else
+        isAudioSessionActive = true
+        #endif
+    }
+
+    /// Extracts a normalized [0, 1] perceptual level from `SkydiveAudio.waveformSnapshot`.
+    /// Lower 20 bits pack five 4-bit RMS buckets (0...8), newest in bits 0...3.
+    static func normalizedLevel(fromWaveformSnapshot snapshot: UInt64) -> Float {
+        let newest = Float(snapshot & 0xF) / 8.0
+        let previous = Float((snapshot >> 4) & 0xF) / 8.0
+        return min(1.0, max(newest, previous * 0.7))
     }
 
     private func currentAudioRouteSummary() -> String {
@@ -732,14 +767,19 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
             }
         }
 
-        // Convert WebRTC linear audioLevel [0, 1] into a smooth perceptual meter for the orb & waveform.
-        let level: Float = microphoneRequestedEnabled ? min(1, Float(sqrt(max(0, rawMicLevel)) * 1.45)) : 0
+        // Combine RemoteIO's real hardware PCM waveform level with WebRTC's media-source stat
+        // so the main-screen micro-waveform always reacts immediately to live microphone input.
+        let remoteIOLevel = audioDevice.map { Self.normalizedLevel(fromWaveformSnapshot: $0.waveformSnapshot) } ?? 0
+        let statsLevel = min(1, Float(sqrt(max(0, rawMicLevel)) * 1.45))
+        let level: Float = microphoneRequestedEnabled ? max(remoteIOLevel, statsLevel) : 0
         onAudioLevel?(level)
 
         if audioTxBytes > 0 && !loggedFirstAudioTx {
             loggedFirstAudioTx = true
             KairosLog.info(.audio, source: "SkydiveWebRTC", "Audio uplink confirmed (mic RTP flowing)", metadata: [
-                "txBytes": "\(audioTxBytes)"
+                "txBytes": "\(audioTxBytes)",
+                "remoteIOIn": "\(audioDevice?.inputFrames ?? 0)",
+                "remoteIODelivered": "\(audioDevice?.deliveredFrames ?? 0)"
             ])
         }
         if audioRxBytes > 0 && !loggedFirstAudioRx {
@@ -755,7 +795,10 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
             warnedNoAudioTx = true
             KairosLog.warn(.audio, source: "SkydiveWebRTC", "No mic audio bytes sent 4s after connect", metadata: [
                 "route": currentAudioRouteSummary(),
-                "rtcAudioEnabled": "\(RTCAudioSession.sharedInstance().isAudioEnabled)"
+                "remoteIOIn": "\(audioDevice?.inputFrames ?? 0)",
+                "remoteIODelivered": "\(audioDevice?.deliveredFrames ?? 0)",
+                "remoteIOHasSignal": "\(audioDevice?.hasSignal ?? false)",
+                "remoteIOStatus": "\(audioDevice?.lastStatus ?? 0)"
             ])
         }
 
@@ -765,6 +808,8 @@ final class SkydiveWebRTCTransport: SkydiveDataChannelTransport {
                 "audioTxBytes": "\(audioTxBytes)",
                 "audioRxBytes": "\(audioRxBytes)",
                 "videoTxFrames": "\(videoTxFrames)",
+                "remoteIOIn": "\(audioDevice?.inputFrames ?? 0)",
+                "remoteIODelivered": "\(audioDevice?.deliveredFrames ?? 0)",
                 "micLevel": String(format: "%.2f", level)
             ])
         }

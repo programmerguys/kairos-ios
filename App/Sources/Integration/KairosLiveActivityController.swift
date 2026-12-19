@@ -1,5 +1,6 @@
 import ActivityKit
 import Foundation
+import KairosBrain
 
 /// Owns the one Kairos Live Activity: starts it with the session, mirrors every phase change
 /// (including each second of the 3-second high-risk countdown) into the Dynamic Island, and ends it
@@ -24,11 +25,68 @@ final class KairosLiveActivityController {
         }
     }
 
-    func update(_ state: KairosActivityAttributes.ContentState) {
-        guard let activity, state != lastState else { return }
+    func update(
+        _ state: KairosActivityAttributes.ContentState,
+        alert: AlertConfiguration? = nil,
+        relevanceScore: Double = 60
+    ) {
+        guard let activity else { return }
+        if alert == nil && state == lastState { return }
         lastState = state
         let id = activity.id
-        Task.detached { await Self.live(id)?.update(.init(state: state, staleDate: nil)) }
+        let content = ActivityContent(state: state, staleDate: nil, relevanceScore: relevanceScore)
+        Task.detached {
+            await Self.live(id)?.update(content, alertConfiguration: alert)
+        }
+    }
+
+    /// Pushes a screen-text annotation (`computer.label`, `computer.label.updated`, `computer.ink`)
+    /// to the Dynamic Island, attaching an `AlertConfiguration` top banner for replies/done/help
+    /// so the user receives complete feedback even while inside a third-party app.
+    func pushAnnotation(
+        text: String,
+        kind: LiveAnnotationKind,
+        phase: KairosSessionPhase,
+        brainName: String
+    ) {
+        let clipped = Self.clipUTF8(text, maxBytes: 240)
+        guard !clipped.isEmpty else { return }
+        var state = Self.contentState(for: phase, brainName: brainName, heard: clipped)
+        let alert: AlertConfiguration?
+        let score: Double
+        switch kind {
+        case .label:
+            state.label = Self.clipUTF8(clipped, maxBytes: 48)
+            alert = nil
+            score = 60
+        case .reply:
+            state.label = "Kairos 回复"
+            alert = AlertConfiguration(title: "Kairos", body: "\(clipped)", sound: .default)
+            score = 100
+        case .done:
+            state.label = "Kairos 已完成"
+            alert = AlertConfiguration(title: "Kairos · 已完成", body: "\(clipped)", sound: .default)
+            score = 100
+        case .help:
+            state.label = "Kairos 需要协助"
+            alert = AlertConfiguration(title: "Kairos 需要协助", body: "\(clipped)", sound: .default)
+            score = 100
+        }
+        if activity == nil {
+            start(state)
+        }
+        update(state, alert: alert, relevanceScore: score)
+    }
+
+    private static func clipUTF8(_ value: String, maxBytes: Int) -> String {
+        let compact = value.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard compact.utf8.count > maxBytes else { return compact }
+        var result = ""
+        for ch in compact {
+            if result.utf8.count + ch.utf8.count > maxBytes - 3 { break }
+            result.append(ch)
+        }
+        return result + "…"
     }
 
     func end(_ final: KairosActivityAttributes.ContentState? = nil) {

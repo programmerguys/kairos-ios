@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.12] - 2026-12-19
+
+### Fixed
+- **Eliminated `CoreDeviceError 9022` ("A phone or VoIP call is currently in progress") across all third-party apps (e.g. Renma) by replacing WebRTC's default `VoiceProcessingIO` VoIP unit with custom `kAudioUnitSubType_RemoteIO` (`SkydiveAudio`)**:
+  - Added Objective-C `SkydiveAudio` (`RTCAudioDevice`) and `SkydiveWaveform.h` (derived from `JuanQuenga/skydive-ios`, Apache-2.0) via `App/Sources/KairosApp-Bridging-Header.h`, injected into `RTCPeerConnectionFactory(encoderFactory:decoderFactory:audioDevice:)`.
+  - Replaced `RTCAudioSession` + `AVAudioSession.Mode.voiceChat` in `SkydiveWebRTCTransport` (and updated `KairosAudioSessionManager` + `KairosAppCoordinator`) with `AVAudioSession.Category.playAndRecord`, `mode: .default`, `options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]`, 48 kHz / 10ms IO buffer, and clean `stopCapture()` + `setActive(false, options: [.notifyOthersOnDeactivation])` on pause, stop, and termination.
+  - Wired `SkydiveAudio.waveformSnapshot` into the main-screen micro-waveform so real RemoteIO PCM levels drive the audio meter alongside WebRTC RTP telemetry.
+  - Preserved all v0.1.11 `DeviceHubFFI` protections (`257/258` dual-screen HID surface selection, `video_only`-first + `audio -> video` fallback, non-fatal HID guards).
+
+### Added
+- **Screen-text annotation feedback (`computer.label` / `computer.label.updated` / `computer.ink`)**:
+  - `ChatGPTSkydiveBrain` now parses and emits `.annotation(text:kind:)` events for `computer.label`, `computer.label.updated`, and `computer.ink` (`text` / `text1`, including `[done]` and `[help]` prefixes), while keeping immediate `succeeded` receipts for `computer.rect`, `computer.clear`, and `computer.annotations.clear`.
+  - Wired `.annotation` through `LiveBrainActionModel` -> `KairosAppCoordinator` -> `KairosLiveActivityController` (Dynamic Island update + `AlertConfiguration` top banner for replies/done/help so full feedback is visible inside third-party apps), main-screen status capsule, and `KairosLogStore`.
+
 ## [0.1.11] - 2026-12-19
 
 ### Fixed

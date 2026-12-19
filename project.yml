@@ -10,8 +10,8 @@ settings:
   base:
     DEVELOPMENT_TEAM: 79G6523CV6          # CyberPoet LLC (public team id, not a secret)
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "0.1.11"
-    CURRENT_PROJECT_VERSION: "12"
+    MARKETING_VERSION: "0.1.12"
+    CURRENT_PROJECT_VERSION: "13"
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -170,6 +170,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.haipro.kairos
+        SWIFT_OBJC_BRIDGING_HEADER: App/Sources/KairosApp-Bridging-Header.h
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: YES
         "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64

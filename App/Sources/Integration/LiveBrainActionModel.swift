@@ -7,6 +7,7 @@ import KairosDriver
 enum LiveBrainSideEvent: Sendable {
     case usage(ModalityTokens, costCNY: Double)
     case text(String)
+    case annotation(text: String, kind: LiveAnnotationKind)
     case audio(Data, sampleRate: Int)
     case unsolicitedAction
     case disconnected(String)
@@ -334,6 +335,9 @@ actor LiveBrainActionModel: ActionModel {
         case .textDelta(let text):
             noteActivity()
             sideEvents(.text(text))
+        case .annotation(let text, let kind):
+            lastEventAt = .now
+            sideEvents(.annotation(text: text, kind: kind))
         case .audioPCM16(let data, let rate):
             noteActivity()
             sideEvents(.audio(data, sampleRate: rate))

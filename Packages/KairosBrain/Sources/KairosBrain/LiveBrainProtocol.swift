@@ -68,12 +68,35 @@ public struct LiveBrainSessionConfig: Sendable, Equatable {
     }
 }
 
+/// Classification of screen-text annotations emitted by realtime computer-use brains
+/// (`computer.label`, `computer.label.updated`, `computer.ink`).
+public enum LiveAnnotationKind: String, Sendable, Equatable {
+    /// Progress or status label (e.g. `computer.label` / `computer.label.updated`).
+    case label
+    /// Direct text reply to the user (e.g. `computer.ink` text).
+    case reply
+    /// Model is asking the user for help (`computer.ink` with `[help]` prefix).
+    case help
+    /// Task completion summary (`computer.ink` with `[done]` prefix).
+    case done
+
+    /// True when the annotation should surface as a high-priority Live Activity alert banner
+    /// so the user sees it immediately even while inside a third-party app.
+    public var needsAlertBanner: Bool {
+        switch self {
+        case .reply, .help, .done: return true
+        case .label: return false
+        }
+    }
+}
+
 /// Events emitted by any live brain session.
 public enum LiveBrainEvent: Sendable, Equatable {
     case connected
     case disconnected(reason: String)
     case action(commandID: String?, action: Action)
     case textDelta(String)
+    case annotation(text: String, kind: LiveAnnotationKind)
     case audioPCM16(Data, sampleRate: Int)
     case turnCommitted(itemID: String?)
     case contextItemDeleted(itemID: String)

@@ -78,7 +78,7 @@ public struct SkydiveCommandDecoder: Sendable {
                 ?? ((command["ms"] as? Double ?? 250) / 1000.0)
             return .wait(seconds: max(0, seconds))
 
-        case "computer.inspect", "computer.label", "computer.clear", "computer.rect":
+        case "computer.inspect", "computer.label", "computer.clear", "computer.annotations.clear", "computer.rect", "computer.ink":
             return nil
 
         case "computer.hotkey":
@@ -236,6 +236,47 @@ public struct SkydiveCommandDecoder: Sendable {
         default:
             throw LiveBrainError.unsupportedCommand(kind)
         }
+    }
+
+    /// Extracts user-visible text annotation from `computer.label.updated`, `computer.label`, or `computer.ink`.
+    public static func extractAnnotation(from payload: [String: Any]) -> (text: String, kind: LiveAnnotationKind)? {
+        guard let kind = payload["type"] as? String else { return nil }
+        switch kind {
+        case "computer.label.updated", "computer.label":
+            let raw = (payload["title"] ?? payload["text"] ?? payload["label"] ?? payload["message"]) as? String
+            guard let clean = cleanAnnotationText(raw) else { return nil }
+            return (clean, .label)
+
+        case "computer.ink":
+            let ink = payload["ink"] as? [String: Any] ?? payload
+            if let tool = (ink["tool"] ?? payload["tool"]) as? String {
+                let lower = tool.lowercased()
+                guard lower == "text1" || lower == "text" else { return nil }
+            }
+            let raw = (ink["text"] ?? payload["text"] ?? ink["label"] ?? payload["label"]) as? String
+            guard let clean = cleanAnnotationText(raw) else { return nil }
+            let lower = clean.lowercased()
+            if lower.hasPrefix("[done]") {
+                let body = cleanAnnotationText(String(clean.dropFirst("[done]".count))) ?? clean
+                return (body, .done)
+            }
+            if lower.hasPrefix("[help]") {
+                let body = cleanAnnotationText(String(clean.dropFirst("[help]".count))) ?? clean
+                return (body, .help)
+            }
+            return (clean, .reply)
+
+        default:
+            return nil
+        }
+    }
+
+    private static func cleanAnnotationText(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let filtered = String(raw.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0)
+        }).trimmingCharacters(in: .whitespacesAndNewlines)
+        return filtered.isEmpty ? nil : filtered
     }
 
     private func axis(_ value: Any?, previous: Double?, limit: Int) throws -> Double? {
@@ -472,6 +513,13 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
                 KairosLog.debug(.webrtc, source: "SkydiveBrain", "Safety check finished", metadata: ["outcome": outcome])
             }
 
+        case "computer.label.updated":
+            if let note = SkydiveCommandDecoder.extractAnnotation(from: event) {
+                KairosLog.info(.brain, source: "SkydiveBrain", "Label updated: \(String(note.text.prefix(120)))")
+                continuation.yield(.activity)
+                continuation.yield(.annotation(text: note.text, kind: note.kind))
+            }
+
         case "computer.commands":
             guard let updates = event["updates"] as? [[String: Any]] else { return }
             KairosLog.info(.webrtc, source: "SkydiveBrain", "Received computer.commands", metadata: ["updates": "\(updates.count)"])
@@ -500,13 +548,15 @@ public actor ChatGPTSkydiveBrain: LiveBrainProtocol {
                         KairosLog.info(.brain, source: "SkydiveBrain", "Decoded command: \(commandType) -> \(action)", metadata: ["id": id])
                         continuation.yield(.action(commandID: id, action: action))
                     } else {
-                        var meta: [String: String] = ["id": id]
-                        if let labelText = (body["text"] ?? body["label"] ?? body["message"]) as? String, !labelText.isEmpty {
-                            meta["label"] = String(labelText.prefix(120))
-                        }
-                        KairosLog.debug(.brain, source: "SkydiveBrain", "Acknowledged no-op command: \(commandType)", metadata: meta)
-                        if commandType == "computer.label" {
+                        if let note = SkydiveCommandDecoder.extractAnnotation(from: body) {
+                            KairosLog.info(.brain, source: "SkydiveBrain", "Decoded annotation \(commandType) (\(note.kind.rawValue)): \(String(note.text.prefix(120)))", metadata: ["id": id])
                             continuation.yield(.activity)
+                            continuation.yield(.annotation(text: note.text, kind: note.kind))
+                        } else {
+                            KairosLog.debug(.brain, source: "SkydiveBrain", "Acknowledged no-op command: \(commandType)", metadata: ["id": id])
+                            if commandType == "computer.label" || commandType == "computer.ink" {
+                                continuation.yield(.activity)
+                            }
                         }
                         immediateReceipts.append(LiveCommandReceipt(commandID: id, succeeded: true, timestampMicros: currentTimestampMicros()))
                     }

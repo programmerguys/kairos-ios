@@ -788,3 +788,117 @@ struct KairosLogStoreTests {
         #expect(store.snapshot().isEmpty)
     }
 }
+
+// MARK: - Skydive Screen Annotation Tests
+
+@Suite("ChatGPTSkydiveBrain Annotations")
+struct SkydiveAnnotationTests {
+    @Test("Extracts and forwards computer.label.updated, computer.label, computer.ink, and acknowledges computer.rect")
+    func forwardsLabelsAndInkAndAcknowledgesRect() async throws {
+        let transport = MockSkydiveTransport()
+        let secrets = InMemorySecretProvider([.chatgptSkydiveToken: "test-skydive-token"])
+        let brain = ChatGPTSkydiveBrain(transport: transport, secretProvider: secrets)
+
+        try await brain.connect(configuration: LiveBrainSessionConfig(
+            sessionID: "s-ann-1",
+            goal: "测试屏幕标注",
+            viewportWidth: 720,
+            viewportHeight: 1560
+        ))
+
+        let collected = Task<[LiveBrainEvent], Never> {
+            var list: [LiveBrainEvent] = []
+            for await event in brain.events {
+                list.append(event)
+                if case .disconnected = event { break }
+            }
+            return list
+        }
+
+        // 1) Top-level computer.label.updated
+        let labelUpdated: [String: Any] = [
+            "type": "computer.label.updated",
+            "title": "正在查找联系人"
+        ]
+        await transport.pushServerData(try JSONSerialization.data(withJSONObject: labelUpdated))
+
+        // 2) computer.commands batch containing computer.label, computer.ink (reply, [done], [help], non-text), and computer.rect
+        let batch: [String: Any] = [
+            "type": "computer.commands",
+            "updates": [
+                [
+                    "op": "ready",
+                    "command_id": "cmd_lbl",
+                    "command": ["type": "computer.label", "text": "已打开人马"]
+                ],
+                [
+                    "op": "ready",
+                    "command_id": "cmd_ink_reply",
+                    "command": [
+                        "type": "computer.ink",
+                        "ink": ["tool": "text1", "text": "已帮你找到未读消息"]
+                    ]
+                ],
+                [
+                    "op": "ready",
+                    "command_id": "cmd_ink_done",
+                    "command": [
+                        "type": "computer.ink",
+                        "ink": ["tool": "text", "text": "[done] 消息已发送"]
+                    ]
+                ],
+                [
+                    "op": "ready",
+                    "command_id": "cmd_ink_help",
+                    "command": [
+                        "type": "computer.ink",
+                        "tool": "text1",
+                        "text": "[help] 请确认收件人"
+                    ]
+                ],
+                [
+                    "op": "ready",
+                    "command_id": "cmd_ink_draw",
+                    "command": [
+                        "type": "computer.ink",
+                        "ink": ["tool": "pen", "text": "ignored"]
+                    ]
+                ],
+                [
+                    "op": "ready",
+                    "command_id": "cmd_rect",
+                    "command": ["type": "computer.rect", "x": 10, "y": 20, "width": 100, "height": 50]
+                ]
+            ]
+        ]
+        await transport.pushServerData(try JSONSerialization.data(withJSONObject: batch))
+
+        try await Task.sleep(for: .milliseconds(100))
+        await brain.disconnect()
+        let events = await collected.value
+
+        #expect(events.contains(.annotation(text: "正在查找联系人", kind: .label)))
+        #expect(events.contains(.annotation(text: "已打开人马", kind: .label)))
+        #expect(events.contains(.annotation(text: "已帮你找到未读消息", kind: .reply)))
+        #expect(events.contains(.annotation(text: "消息已发送", kind: .done)))
+        #expect(events.contains(.annotation(text: "请确认收件人", kind: .help)))
+        #expect(!events.contains(.annotation(text: "ignored", kind: .reply)))
+
+        // Verify all 6 command IDs in computer.commands received succeeded receipts.
+        let sentMessages = await transport.sentChannelMessages
+        #expect(!sentMessages.isEmpty)
+        var succeededIDs = Set<String>()
+        for data in sentMessages {
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               obj["type"] as? String == "computer.command.results",
+               let results = obj["results"] as? [[String: Any]] {
+                for r in results where r["status"] as? String == "succeeded" {
+                    if let id = r["command_id"] as? String {
+                        succeededIDs.insert(id)
+                    }
+                }
+            }
+        }
+        #expect(succeededIDs == ["cmd_lbl", "cmd_ink_reply", "cmd_ink_done", "cmd_ink_help", "cmd_ink_draw", "cmd_rect"])
+    }
+}
